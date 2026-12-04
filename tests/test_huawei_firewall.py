@@ -48,3 +48,10 @@ def test_firewall_error_detection_avoids_description_false_positive():
     assert HuaweiFirewallClient._failed("description error_scanner accepted") is False
     assert HuaweiFirewallClient._failed("\n% Error: invalid parameter") is True
     assert HuaweiFirewallClient._failed("\n Invalid command: firewall") is True
+
+
+def test_verified_device_list_needs_authoritative_total():
+    client = StubFirewall(["Total:1\nUnexpected format"])
+    with pytest.raises(ExternalServiceError, match="名单条数"):
+        client.verified_items("whitelist")
+    assert StubFirewall(["Total: 0\n"]).verified_items("whitelist") == []

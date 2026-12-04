@@ -9,6 +9,8 @@ from typing import Any
 
 from .errors import ConfigError
 
+DEFAULT_DATABASE_PATHS = {Path("data/monitor.db"), Path("~/.monitor3/monitor.db")}
+
 
 def _merge(base: dict, override: dict) -> dict:
     result = deepcopy(base)
@@ -24,6 +26,14 @@ def _merge(base: dict, override: dict) -> dict:
 class Settings:
     raw: dict[str, Any]
     config_path: Path
+    default_root: Path | None = None
+
+    @property
+    def runtime_root(self) -> Path:
+        value = os.getenv("MONITOR_ROOT")
+        if value:
+            return Path(value).expanduser().resolve()
+        return self.default_root or self.config_path.parent.parent
 
     def section(self, name: str) -> dict[str, Any]:
         value = self.raw.get(name, {})
@@ -31,12 +41,16 @@ class Settings:
 
     @property
     def database_path(self) -> Path:
-        raw = os.getenv("MONITOR_DB_PATH") or self.section("database").get("path", "./data/monitor.db")
-        return _resolve(self.config_path.parent.parent, raw)
+        override = os.getenv("MONITOR_DB_PATH")
+        raw = override or self.section("database").get("path", "./data/monitor.db")
+        if not override and os.getenv("MONITOR_DATA_DIR") and Path(raw) in DEFAULT_DATABASE_PATHS:
+            return self.data_dir / "monitor.db"
+        return _resolve(self.runtime_root, raw)
 
     @property
     def data_dir(self) -> Path:
-        return _resolve(self.config_path.parent.parent, self.section("app").get("data_dir", "./data"))
+        raw = os.getenv("MONITOR_DATA_DIR") or self.section("app").get("data_dir", "./data")
+        return _resolve(self.runtime_root, raw)
 
     @property
     def admin_token(self) -> str:
@@ -74,34 +88,44 @@ def _resolve(root: Path, value: str | os.PathLike) -> Path:
     return path if path.is_absolute() else (root / path).resolve()
 
 
+def runtime_root(settings) -> Path:
+    return getattr(settings, "runtime_root", settings.config_path.parent.parent)
+
+
+def _read_mapping(yaml, path) -> dict:
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ConfigError(f"Unable to read configuration {path}: {exc}") from exc
+    if document is None:
+        return {}
+    if not isinstance(document, dict):
+        raise ConfigError(f"Configuration root must be a mapping: {path}")
+    return document
+
+
 def load_settings(path: str | None = None) -> Settings:
     try:
         import yaml
     except ImportError as exc:
         raise ConfigError("PyYAML is required; install project dependencies first") from exc
-    defaults = yaml.safe_load(resources.files("monitor.resources").joinpath("base.yaml").read_text(
-        encoding="utf-8")) or {}
+    bundled = resources.files("monitor.resources").joinpath("base.yaml")
+    defaults = _read_mapping(yaml, bundled)
+    root_override = os.getenv("MONITOR_ROOT")
+    working_root = Path(root_override).expanduser().resolve() if root_override else Path.cwd()
     candidate = path or os.getenv("MONITOR_CONFIG")
     if not candidate:
         source_tree = Path(__file__).resolve().parents[3] / "config" / "base.yaml"
-        working_tree = Path.cwd() / "config" / "base.yaml"
-        if working_tree.exists():
+        working_tree = working_root / "config" / "base.yaml"
+        if working_tree.is_file():
             candidate = working_tree
-        elif source_tree.exists():
+        elif not root_override and Path(__file__).resolve().parents[2].name == "src" and source_tree.is_file():
             candidate = source_tree
-        else:
-            candidate = Path(str(resources.files("monitor.resources").joinpath("base.yaml")))
-    config_path = Path(candidate).expanduser().resolve()
-    if not config_path.exists():
+    config_path = _resolve(working_root, candidate) if candidate else Path(str(bundled))
+    if candidate and not config_path.is_file():
         raise ConfigError(f"Config file not found: {config_path}")
-    with config_path.open("r", encoding="utf-8") as stream:
-        override = yaml.safe_load(stream) or {}
-    if not isinstance(override, dict):
-        raise ConfigError("Configuration root must be a mapping")
-    raw = _merge(defaults, override)
+    raw = _merge(defaults, _read_mapping(yaml, config_path)) if candidate else defaults
     extra = os.getenv("MONITOR_DEVICES_CONFIG")
     if extra:
-        with Path(extra).open("r", encoding="utf-8") as stream:
-            raw = _merge(raw, yaml.safe_load(stream) or {})
-    settings = Settings(raw=raw, config_path=config_path)
-    return settings
+        raw = _merge(raw, _read_mapping(yaml, _resolve(working_root, extra)))
+    return Settings(raw=raw, config_path=config_path, default_root=None if candidate else working_root)

@@ -39,6 +39,20 @@ def decrypt_secret(settings, ciphertext: str) -> dict:
         raise ExternalServiceError("stored notification secret cannot be decrypted") from exc
 
 
+def build_channel_notifier(row, settings, registry):
+    config = json.loads(row["config_json"] or "{}")
+    secret = decrypt_secret(settings, row["secret_encrypted"])
+    provider = row["provider"]
+    config["enabled"] = bool(row["enabled"])
+    if provider == "wechat":
+        config["webhook"] = secret.get("webhook", "")
+    elif provider == "sms_webhook":
+        config["url"] = secret.get("url", "")
+    return registry.load("notifiers", provider)(
+        config, password=secret.get("password", ""), token=secret.get("token", ""), registry=registry
+    )
+
+
 def database_notifier(db, settings, registry):
     """Build enabled Web-managed channels, or fall back to file/env config.
 
@@ -54,22 +68,7 @@ def database_notifier(db, settings, registry):
         return factory({**config, "webhook": settings.webhook, "url": settings.generic_webhook_url},
                        password=settings.smtp_password, secret=settings.webhook_secret,
                        registry=registry)
-    notifiers = []
-    for row in rows:
-        if not row["enabled"]:
-            continue
-        config = json.loads(row["config_json"] or "{}")
-        secret = decrypt_secret(settings, row["secret_encrypted"])
-        provider = row["provider"]
-        factory = registry.load("notifiers", provider)
-        if provider == "wechat":
-            config.update({"enabled": True, "webhook": secret.get("webhook", "")})
-        elif provider == "smtp":
-            config["enabled"] = True
-        elif provider == "sms_webhook":
-            config.update({"enabled": True, "url": secret.get("url", "")})
-        notifiers.append(factory(config, password=secret.get("password", ""),
-                                 token=secret.get("token", ""), registry=registry))
+    notifiers = [build_channel_notifier(row, settings, registry) for row in rows if row["enabled"]]
     if not notifiers:
         return DisabledNotifier()
     return notifiers[0] if len(notifiers) == 1 else FanoutNotifier(notifiers, require_all=False)

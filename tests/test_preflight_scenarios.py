@@ -44,7 +44,7 @@ def db(tmp_path):
 def activity(at, username="alice"):
     stamp = at.astimezone(timezone(timedelta(hours=8))).strftime("%b %d %H:%M:%S")
     return (f"{stamp} FW %%01SECLOG/6/SESSION_SETUP(l):"
-            "SourceIP=172.16.90.8,DestinationIP=192.0.2.1,"
+            "SourceIP=10.40.90.8,DestinationIP=192.0.2.1,"
             f"PolicyName=SSLVPN_access,UserName={username}.\n")
 
 
@@ -79,7 +79,7 @@ def test_partial_write_completes_as_one_record(db, tmp_path):
 def test_repeated_late_login_audit_preserves_activity(db):
     now = utc_now().replace(microsecond=0)
     stamp = (now-timedelta(minutes=2)).astimezone(timezone(timedelta(hours=8))).strftime("%b %d %H:%M:%S")
-    line = f"{stamp} FW USERLOGINSUCC User Name=alice, Virtual IP=172.16.90.8, Client IP=203.0.113.8"
+    line = f"{stamp} FW USERLOGINSUCC User Name=alice, Virtual IP=10.40.90.8, Client IP=203.0.113.8"
     process_line(db, Geo(), "vpn-test", activity(now))
     process_line(db, Geo(), "vpn-test", line)
     process_line(db, Geo(), "vpn-test", line)
@@ -92,7 +92,7 @@ def test_repeated_late_login_audit_preserves_activity(db):
 def test_new_activity_after_logout_can_reconnect(db):
     now = utc_now().replace(microsecond=0)
     stamp = (now-timedelta(minutes=1)).astimezone(timezone(timedelta(hours=8))).strftime("%b %d %H:%M:%S")
-    process_line(db, Geo(), "vpn-test", f"{stamp} FW USERLOGOUT User Name=alice, Virtual IP=172.16.90.8, Client IP=203.0.113.8, Logout Reason=timeout)")
+    process_line(db, Geo(), "vpn-test", f"{stamp} FW USERLOGOUT User Name=alice, Virtual IP=10.40.90.8, Client IP=203.0.113.8, Logout Reason=timeout)")
     process_line(db, Geo(), "vpn-test", activity(now))
     with db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM vpn_sessions WHERE status='active'").fetchone()[0] == 1
@@ -102,8 +102,8 @@ def test_restart_reconciliation_respects_logout(db, tmp_path):
     now = utc_now().replace(microsecond=0)
     login_stamp = (now - timedelta(minutes=3)).astimezone(timezone(timedelta(hours=8))).strftime("%b %d %H:%M:%S")
     logout_stamp = (now - timedelta(minutes=1)).astimezone(timezone(timedelta(hours=8))).strftime("%b %d %H:%M:%S")
-    login = f"{login_stamp} FW USERLOGINSUCC User Name=alice, Virtual IP=172.16.90.8, Client IP=203.0.113.8"
-    logout = f"{logout_stamp} FW USERLOGOUT User Name=alice, Virtual IP=172.16.90.8, Client IP=203.0.113.8, Logout Reason=timeout)"
+    login = f"{login_stamp} FW USERLOGINSUCC User Name=alice, Virtual IP=10.40.90.8, Client IP=203.0.113.8"
+    logout = f"{logout_stamp} FW USERLOGOUT User Name=alice, Virtual IP=10.40.90.8, Client IP=203.0.113.8, Logout Reason=timeout)"
     process_line(db, Geo(), "vpn-test", login)
     process_line(db, Geo(), "vpn-test", logout)
     log = tmp_path / "vpn.log"
@@ -177,9 +177,9 @@ def test_discovery_database_lock_keeps_record_for_retry(db, tmp_path, monkeypatc
     log.write_text("Sep 10 19:00:00 H3C %%10FILTER/6/FILTER: SrcIPAddr(5)=203.0.113.8;DstIPAddr(5)=192.0.2.1;Event(5)=Deny;\n", encoding="utf-8")
     with db.transaction() as conn:
         conn.execute("""INSERT INTO discovered_devices(id,source_ip,status,parser,source,
-                     log_glob,first_seen_at,last_seen_at) VALUES(?,?,?,?,?,?,?,?)""",
+                     log_glob,first_seen_at,last_seen_at,confirmed_at) VALUES(?,?,?,?,?,?,?,?,?)""",
                      ("h3c-test", "192.0.2.21", "observing", "h3c_security", "H3C_SECURITY",
-                      str(log), utc_now().isoformat(), utc_now().isoformat()))
+                      str(log), utc_now().isoformat(), utc_now().isoformat(), utc_now().isoformat()))
     def locked(*args, **kwargs):
         raise sqlite3.OperationalError("database is locked")
     monkeypatch.setattr(discovery_worker.EventService, "submit", locked)

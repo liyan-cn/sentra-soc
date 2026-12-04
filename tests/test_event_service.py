@@ -37,9 +37,10 @@ def test_whitelist_cidr_overrides_block_policy(tmp_path):
                      ("8.8.8.0/24", "trusted scanner", datetime.now(timezone.utc).isoformat()))
     service = EventService(db, {"defaults": {"warn_threshold": 1, "block_threshold": 1}})
     decision = service.submit(event("trusted"), "美国")
-    assert decision.decision == DecisionType.IGNORE
+    assert decision.decision == DecisionType.OBSERVE
     with db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM action_outbox").fetchone()[0] == 0
+        assert conn.execute("SELECT status FROM soc_alerts").fetchone()[0] == "open"
 
 
 def test_concurrent_duplicate_events_create_one_decision_and_action(tmp_path):

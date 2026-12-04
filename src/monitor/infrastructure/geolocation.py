@@ -3,11 +3,15 @@ from __future__ import annotations
 import ipaddress
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import requests
 
 from monitor.domain.models import utc_now
+from monitor.infrastructure.offline_geo import geo_file, xdb_region
+
+
+CHINA_TIME = timezone(timedelta(hours=8))
 
 
 class GeoLocationService:
@@ -41,36 +45,64 @@ class GeoLocationService:
 
     def lookup(self, ip: str) -> str:
         address = ipaddress.ip_address(ip)
-        if address.is_private or address.is_loopback:
+        if not address.is_global or address.is_multicast:
             return "INTERNAL"
+        ip = str(address)
         now = utc_now()
         with self.db.connect() as conn:
-            row = conn.execute("SELECT * FROM ip_geo_cache WHERE ip=? AND expires_at>?", (ip, now.isoformat())).fetchone()
-            if row:
-                return "/".join(x for x in (row["country"], row["region"], row["city"]) if x) or "UNKNOWN"
-        if self._circuit_open():
-            return "UNKNOWN"
+            row = conn.execute("SELECT * FROM ip_geo_cache WHERE ip=?", (ip,)).fetchone()
+        fallback = "/".join(row[key] for key in ("country", "region", "city") if row[key]) if row else ""
+        if row:
+            updated = datetime.fromisoformat(row["updated_at"])
+            today = updated.astimezone(CHINA_TIME).date() == now.astimezone(CHINA_TIME).date()
+            if today and row["status"] == "ok" and fallback:
+                return fallback
+            library = geo_file(self.db, address.version)
+            try:
+                installed_after_lookup = library.stat().st_mtime > updated.timestamp()
+            except OSError:
+                installed_after_lookup = False
+            if today and row["status"] == "offline" and fallback and not installed_after_lookup:
+                return fallback
+            if row["status"] == "error" and row["expires_at"] > now.isoformat():
+                if not installed_after_lookup:
+                    return fallback or "UNKNOWN"
         status, country, region, city = "error", "", "", ""
-        try:
-            response = requests.get(
-                self.endpoint.format(ip=ip), timeout=self.timeout_seconds,
-                headers={"User-Agent": "Monitor3-SOC/3.0"},
-            )
-            response.raise_for_status()
-            data = response.json()
-            if data.get("status") == "success":
-                status, country, region, city = "ok", data.get("country", ""), data.get("regionName", ""), data.get("city", "")
-        except Exception:  # Intentional fail-open parsing/enrichment or best-effort failure-state persistence.  # nosec B110
-            pass
-        self._record_result(status == "ok")
+        api_skipped = self._circuit_open()
+        if not api_skipped:
+            try:
+                response = requests.get(
+                    self.endpoint.format(ip=ip), timeout=self.timeout_seconds,
+                    headers={"User-Agent": "Monitor3-SOC/3.0"},
+                )
+                response.raise_for_status()
+                data = response.json()
+                if isinstance(data, dict) and data.get("status") == "success":
+                    country, region, city = (str(data.get(key) or "").strip()
+                                             for key in ("country", "regionName", "city"))
+                    if country or region or city:
+                        status = "ok"
+            except (requests.RequestException, ValueError, TypeError):
+                pass
+            self._record_result(status == "ok")
+        if status != "ok":
+            local = xdb_region(self.db, address)
+            if local and any(local):
+                country, region, city = local
+                status = "offline"
+            elif api_skipped:
+                return fallback or "UNKNOWN"
         expires = (now + timedelta(days=self.ttl_days)) if status == "ok" else (
             now + timedelta(minutes=self.failure_ttl_minutes))
         with self.db.transaction(immediate=True, retries=8) as conn:
             conn.execute(
                 """INSERT INTO ip_geo_cache(ip,country,region,city,status,expires_at,updated_at)
-                VALUES(?,?,?,?,?,?,?) ON CONFLICT(ip) DO UPDATE SET country=excluded.country,
-                region=excluded.region,city=excluded.city,status=excluded.status,
-                expires_at=excluded.expires_at,updated_at=excluded.updated_at""",
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(ip) DO UPDATE SET
+                country=CASE WHEN excluded.status='ok' THEN excluded.country ELSE ip_geo_cache.country END,
+                region=CASE WHEN excluded.status='ok' THEN excluded.region ELSE ip_geo_cache.region END,
+                city=CASE WHEN excluded.status='ok' THEN excluded.city ELSE ip_geo_cache.city END,
+                status=excluded.status,expires_at=excluded.expires_at,updated_at=excluded.updated_at
+                WHERE excluded.updated_at>=ip_geo_cache.updated_at""",
                 (ip, country, region, city, status, expires.isoformat(), now.isoformat()),
             )
-        return "/".join(x for x in (country, region, city) if x) or "UNKNOWN"
+        return "/".join(x for x in (country, region, city) if x) or fallback or "UNKNOWN"

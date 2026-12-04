@@ -70,7 +70,7 @@ def test_dptech_ips_ordinary_url_classification_is_not_an_attack():
     parser = get_parser("dptech_ips")
     line = ("Aug 10 10:59:28 2026 DPTECH log-type:url_class;event:alert;"
             "url_class-name:(1610612736)other type;url_class_host:pan.baidu.com;"
-            "url_class_url:unknown;protocol-name:HTTPS;source-ip:172.16.21.215;"
+            "url_class_url:unknown;protocol-name:HTTPS;source-ip:10.40.21.215;"
             "destination-ip:182.61.200.162;")
     with pytest.raises(IgnoredLog):
         parser.parse(line, "ips")

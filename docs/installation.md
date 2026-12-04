@@ -30,6 +30,12 @@ docker compose logs --tail=100 api
 打开 http://127.0.0.1:5001 ，使用自己的令牌登录；大屏路径为 `/display`。
 默认端口仅本机可见；远程使用请通过 SSH 隧道或自行配置 HTTPS 反向代理。
 
+端口冲突时，在 `.env` 设置 `MONITOR_HTTP_PORT` 为可用端口。仅验证看板时，可把
+`MONITOR_DEVICES_CONFIG` 留空，跳过设备文件。需要 VMware 恢复或压缩备份校验时，在构建前设置
+`MONITOR_EXTRAS=vmware-recovery,backup-verify`，也可只填写其中一项。
+首次保存 Web 通知或 VMware 凭据前设置 `MONITOR_CONFIG_ENCRYPTION_KEY`，之后保持其值稳定，
+这样更换访问令牌时还能读取已加密的凭据。
+
 在 `.env` 设置 `MONITOR_LOG_ROOT`（宿主机日志目录）和设备 ID；在
 `config/devices.yaml` 设置容器内 `/logs/...` 路径。只有确实写入日志的设备才应开启：
 
@@ -86,6 +92,14 @@ Linux 持久运行可参考 `deploy/systemd/` 的通用 `/opt/monitor3` 单元�
 部署者需创建 monitor3 用户、创建并授权 `/var/lib/monitor3`、准备
 `/etc/monitor3/monitor3.env`，并根据实际安装目录修改单元；不要直接套用 `*-home.service`。
 配置文件和凭据文件限服务用户读取。生产 API 使用 Gunicorn，Windows 使用 Waitress。
+
+### 使用 wheel 安装
+
+安装发行产物中的 `monitor3-*.whl`。默认数据目录为账号下的 `~/.monitor3/`；
+如果需要隔离数据，可设置 `MONITOR_DATA_DIR` 为单独的可写目录。设置
+`MONITOR_ADMIN_TOKEN` 后，依次运行 `monitor3 migrate`、`monitor3 doctor` 和
+`monitor3-api`。内置规则和网页资源随 wheel 安装。把 `MONITOR_ROOT` 设为绝对路径可以固定
+工作目录无关的数据位置。设备日志路径和正式部署的配置仍按实际环境设置。
 
 ## 验收、备份与升级
 

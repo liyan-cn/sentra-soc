@@ -8,6 +8,7 @@ from monitor.common.config import load_settings
 from monitor.infrastructure.storage_factory import create_storage
 from monitor.infrastructure.backups import create_backup,prune_backups,rehearse_restore,_backup_lock
 from monitor.domain.models import utc_now
+from monitor.services.notification_templates import payload as notification_payload, readable_time
 
 PHASES = {'starting':'准备备份', 'snapshot':'复制数据库快照', 'database_check':'校验备份数据库',
           'compact_snapshot':'整理隔离备份副本（不修改生产库）',
@@ -78,7 +79,11 @@ def run(db):
         save_run(db,{**state,'status':'failed','error':str(exc)[:300]})
         if os.environ.get('MONITOR_BACKUP_FAILURE_NOTIFY', '1') != '0':
             with db.transaction(immediate=True) as conn:
-                EventService._enqueue(conn,'NOTIFY','backup','daily',{'content':f"Monitor3备份流程失败：{state['phase_label']}；{str(exc)[:160]}。请检查安全数据页面。"},'backup-failed:'+utc_now().date().isoformat(),90)
+                notice = notification_payload("backup_failure", {
+                    "phase": state["phase_label"], "error": str(exc)[:160], "time": readable_time(utc_now()),
+                })
+                EventService._enqueue(conn, "NOTIFY", "backup", "daily", notice,
+                                      "backup-failed:" + utc_now().date().isoformat(), 90)
         else:
             print('Backup failure notification muted; failure remains recorded in backup_run.',flush=True)
         raise

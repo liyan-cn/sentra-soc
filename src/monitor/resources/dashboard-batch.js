@@ -78,11 +78,3 @@ document.querySelector('#blackPanel thead tr').innerHTML =
   '<th>IP</th><th>方向</th><th>备注</th><th>状态</th><th>有效期</th><th>加入时间</th><th>命中</th><th>来源</th><th>操作</th>';
 document.querySelector('#whitePanel thead tr').innerHTML =
   '<th>IP / 网段</th><th>方向</th><th>备注</th><th>状态</th><th>有效期</th><th>加入时间</th><th>命中</th><th>来源</th><th>操作</th>';
-
-const reviewHeaderCells = document.querySelectorAll('#reviews thead th');
-reviewHeaderCells[1].textContent = '攻击源 IP';
-const locationHeader = document.createElement('th');
-locationHeader.textContent = '源地址归属地';
-const targetHeader = document.createElement('th');
-targetHeader.textContent = '攻击目标';
-reviewHeaderCells[1].after(locationHeader, targetHeader);

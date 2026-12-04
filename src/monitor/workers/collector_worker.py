@@ -8,6 +8,7 @@ import time
 
 from monitor.common.errors import IgnoredLog
 from monitor.common.logging import configure_logging
+from monitor.common.log_inputs import InputSettingsReader, disabled_log_device, effective_input
 from monitor.common.rules import RuleLoader
 from monitor.common.playbooks import PlaybookLoader
 from monitor.domain.models import utc_now
@@ -59,31 +60,44 @@ def record_failure(db, device_id: str, line: str, exc: Exception) -> bool:
         return False
 
 
-def run(device_id: str):
-    settings, db, _ = build_runtime()
-    stopping = install_shutdown_handlers()
+def run(device_id: str, *, runtime=None, stopping=None, managed_device=None):
+    settings, db, _ = runtime or build_runtime()
+    stopping = stopping or install_shutdown_handlers()
     rule_loader = RuleLoader(settings)
     rules = rule_loader.load()
     playbook_loader = PlaybookLoader(settings, database=db)
     playbooks = playbook_loader.load()
-    device = settings.device(device_id)
+    base_device = managed_device or settings.device(device_id)
+    inputs = InputSettingsReader(db)
+    device = effective_input(base_device, inputs.read())
     parser = get_parser(device["parser"])
     service = EventService(db, rules, settings.section("policy").get("local_region", ""),
-                           playbooks, playbook_loader.version)
+                           playbooks, playbook_loader.version, observation_only=managed_device is not None)
     geo_cfg = settings.section("geolocation")
     geo = create_registry().load("geolocation", str(geo_cfg.get("provider", "ip_api")))(geo_cfg, database=db)
     intel_cfg = settings.section("threat_intelligence")
     intel = create_registry().load("threat_intel", str(intel_cfg.get("provider", "static")))(intel_cfg)
-    source = FileTailSource(db, device_id, device["log_glob"], bool(device.get("start_at_end", False)))
+    source = FileTailSource(db, device_id, device["log_glob"],
+                            bool(device["paths_managed"] or device.get("start_at_end", False)),
+                            reject_symlinks=device["paths_managed"])
     logger = logging.getLogger(f"collector.{device_id}")
     heartbeat_interval = max(5, int(settings.section("workers").get("heartbeat_seconds", 30)))
     last_heartbeat = time.monotonic()
     while not stopping.is_set():
+        overrides = inputs.read()
+        if disabled_log_device(overrides, device_id):
+            stopping.wait(5)
+            continue
+        updated = effective_input(base_device, overrides)
+        if (updated["log_glob"], updated["paths_managed"]) != (device["log_glob"], device["paths_managed"]):
+            source = FileTailSource(db, device_id, updated["log_glob"], start_at_end=True,
+                                    reject_symlinks=updated["paths_managed"])
+        device = updated
         changed, latest_rules = rule_loader.reload_if_changed()
         playbooks_changed, latest_playbooks = playbook_loader.reload_if_changed()
         if changed or playbooks_changed:
             service = EventService(db, latest_rules, settings.section("policy").get("local_region", ""),
-                                   latest_playbooks, playbook_loader.version)
+                                   latest_playbooks, playbook_loader.version, observation_only=managed_device is not None)
             logger.info("policy or playbook rules reloaded", extra={"device": device_id})
         records = source.poll(int(device.get("batch_size", 100)))
         if not records:

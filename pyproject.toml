@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "monitor3"
-version = "3.0.1"
+version = "3.0.30"
 description = "Modular security monitoring and automated firewall response"
 readme = "README.md"
 license = "Apache-2.0"
@@ -28,6 +28,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=9.0.3,<10"]
 backup-verify = ["apsw==3.54.1.0", "zstandard==0.25.0"]
+vmware-recovery = ["pywinrm>=0.5,<0.6"]
 
 [project.scripts]
 monitor3 = "monitor.cli:main"

@@ -45,3 +45,12 @@ def test_successful_lookup_is_cached(tmp_path, monkeypatch):
     assert service.lookup("8.8.4.4") == "US/CA/LA"
     assert service.lookup("8.8.4.4") == "US/CA/LA"
     assert len(calls) == 1
+    with db.transaction() as conn:
+        conn.execute("UPDATE ip_geo_cache SET expires_at='2000-01-01' WHERE ip='8.8.4.4'")
+
+    def unavailable(*_args, **_kwargs):
+        raise requests.Timeout("provider unavailable")
+
+    monkeypatch.setattr(requests, "get", unavailable)
+    assert service.lookup("8.8.4.4") == "US/CA/LA"
+    assert service.lookup("8.8.4.4") == "US/CA/LA"

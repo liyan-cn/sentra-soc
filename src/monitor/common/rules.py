@@ -1,20 +1,26 @@
 from __future__ import annotations
 
 import hashlib
+from importlib import resources
 from pathlib import Path
 
 import yaml
 
 from monitor.common.errors import ConfigError
+from monitor.common.config import runtime_root
 
 
 def rules_path(settings) -> Path:
     path = Path(settings.section("policy").get("rules_file", "./config/rules.yaml"))
     if path.is_absolute():
         return path
-    project_candidate = (settings.config_path.parent.parent / path).resolve()
+    project_candidate = (runtime_root(settings) / path).resolve()
     config_candidate = (settings.config_path.parent / path).resolve()
-    return project_candidate if project_candidate.exists() else config_candidate
+    if project_candidate.exists():
+        return project_candidate
+    if config_candidate.exists() or path != Path("config/rules.yaml"):
+        return config_candidate
+    return Path(str(resources.files("monitor.resources").joinpath("rules.yaml")))
 
 
 def normalize_rules(document: dict) -> dict:

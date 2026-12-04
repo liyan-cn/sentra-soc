@@ -15,7 +15,12 @@ __pycache__
 *.log
 *.tar.gz
 *.zip
-config/server*.yaml
-config/devices.yaml
-config/production.yaml
-config/known_hosts
+config/*
+!config/base.yaml
+!config/rules.yaml
+!config/playbooks.yaml
+*.cer
+*.crt
+*.key
+*.pem
+*.pfx

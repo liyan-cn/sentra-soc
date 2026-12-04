@@ -13,6 +13,37 @@ class FakeSettings:
         return {"rules_file": "./config/rules.yaml"} if name == "policy" else {}
 
 
+def test_notification_template_preview_save_reset_and_delivery(tmp_path):
+    from monitor.services import notification_templates
+
+    db = Database(tmp_path / "templates.db")
+    db.initialize()
+    client = create_app(FakeSettings(), db).test_client()
+    admin = {"Authorization": "Bearer test-secret"}
+    base = "/api/v1/notification-templates"
+    response = client.get(base, headers=admin)
+    assert len(response.json["data"]) == 11
+    assert client.get(base).status_code == 401
+    path = base + "/security_event"
+    original = notification_templates.payload("security_event", {
+        "src_ip":"203.0.113.8", "source":"TOPSEC_WAF", "occurred_at":"2026-12-04 03:55:57",
+    })
+    assert "来源：TOPSEC_WAF\n分类：" in original["content"]
+    assert client.put(path, headers=admin, json={"text":"{{webhook}}"}).status_code == 400
+    text = "{{source}}\n时间：{{occurred_at}}"
+    assert client.post(path + "/preview", headers=admin, json={"text":text}).json["data"]["content"] == (
+        "TOPSEC_WAF\n时间：2026-12-04 03:55:57")
+    assert notification_templates.render_delivery(db, original) == original["content"]
+    assert client.put(path, headers=admin, json={"text":text}).json["data"]["custom"]
+    assert notification_templates.render_delivery(db, original) == "TOPSEC_WAF\n时间：2026-12-04 03:55:57"
+    assert notification_templates.render_delivery(db, {"content":"existing queued message"}) == "existing queued message"
+    assert not client.delete(path, headers=admin).json["data"]["custom"]
+    assert notification_templates.render_delivery(db, original) == original["content"]
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM action_outbox").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE target_type='notification_template'").fetchone()[0] == 2
+
+
 def test_database_lock_returns_retryable_response(tmp_path):
     import sqlite3
     db=Database(tmp_path/'busy.db'); db.initialize()
@@ -26,6 +57,131 @@ def test_database_lock_returns_retryable_response(tmp_path):
     assert response.headers['Retry-After']=='3'
 
 
+def test_device_list_web_crud_requires_opt_in_and_verifies_each_operation(tmp_path, monkeypatch):
+    from monitor.common.config import Settings
+    from monitor.common.errors import ExternalServiceError
+
+    db = Database(tmp_path / "device-lists.db")
+    db.initialize()
+    settings = Settings({"api": {"admin_token": "test-secret"}, "firewall": {
+        "mode": "disabled", "host": "192.0.2.1", "username": "fixture"}}, tmp_path / "config/base.yaml")
+
+    device = {"blacklist": {}, "whitelist": {}}
+    written = []
+
+    class FixtureFirewall:
+        def __init__(self, target, password):
+            assert target["host"] == "192.0.2.1"
+
+        def verified_items(self, list_type):
+            return list(device[list_type].values())
+
+        def write_list_item(self, list_type, ip, *, remove=False, minutes=None, description=""):
+            written.append((list_type, ip, remove))
+            rows = device[list_type]
+            if remove:
+                del rows[ip]
+            else:
+                rows[ip] = {"ip": ip, "list_type": list_type, "reason": "Manual", "direction": "src",
+                            "protocol": "any", "inserted_at": utc_now().isoformat(), "description": description,
+                            "age_time": "Permanent" if minutes is None else str(minutes),
+                            "permanent": minutes is None}
+            return self.verified_items(list_type)
+
+    monkeypatch.setattr("monitor.api.app.HuaweiFirewallClient", FixtureFirewall)
+    client = create_app(settings, db).test_client()
+    headers = {"Authorization": "Bearer test-secret"}
+    base = "/api/v1/firewall-lists"
+    black = base + "/blacklist"
+    target = {"target_id": "default"}
+    payload = {**target, "ip": "192.0.2.10", "reason": "fixture"}
+    assert client.post(black, headers=headers, json=payload).status_code == 409
+    assert written == []
+    assert client.put(base + "/settings", headers=headers, json={**target, "enabled": True}).status_code == 200
+    for list_type in ("blacklist", "whitelist"):
+        path = base + "/" + list_type
+        assert client.post(path, headers=headers, json={**payload, "target_id": "wrong"}).status_code == 409
+        created = client.post(path, headers=headers, json=payload)
+        assert created.json["data"]["outcome"] == "verified"
+        row = client.get(path + "?target_id=default&refresh=1", headers=headers).json["data"]["rows"][0]
+        update = {**payload, "ip": "192.0.2.11", "original_ip": row["ip"], "revision": row["revision"]}
+        assert client.put(path, headers=headers, json={**update, "revision": "old"}).status_code == 409
+        modified = client.put(path, headers=headers, json=update).json["data"]["rows"][0]
+        assert modified["ip"] == "192.0.2.11"
+        deleted = client.delete(path, headers=headers, json={**target, "reason": "cleanup",
+                                "original_ip": modified["ip"], "revision": modified["revision"]})
+        assert deleted.json["data"]["rows"] == []
+    assert len(written) == 8
+    assert client.get("/api/v1/blacklist/sync-target", headers=headers).json["data"]["enforcement"]["mode"] == "disabled"
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM action_outbox").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE action='device_list_verified'").fetchone()[0] == 6
+
+    def unverified(*args, **kwargs):
+        raise ExternalServiceError("fixture readback failed")
+
+    monkeypatch.setattr(FixtureFirewall, "write_list_item", unverified)
+    response = client.post(black, headers=headers, json=payload)
+    assert response.status_code == 502
+    assert response.json["error"]["code"] == "DEVICE_RESULT_UNKNOWN"
+
+
+def test_web_local_list_deletion_cancels_only_unattempted_blacklist_actions(tmp_path):
+    db = Database(tmp_path / "lists.db")
+    db.initialize()
+    client = create_app(FakeSettings(), db).test_client()
+    headers = {"Authorization": "Bearer test-secret"}
+
+    def add_black(ip):
+        result = client.post("/api/v1/blacklist", headers=headers,
+                             json={"ip": ip, "reason": "fixture"})
+        assert result.status_code == 201
+        return result.json["data"]["id"]
+
+    local = add_black("192.0.2.10")
+    mirrored = add_black("192.0.2.11")
+    running = add_black("192.0.2.12")
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO firewall_list_entries(id,list_type,direction,ip,synced_at)
+            VALUES('device-entry','blacklist','src','192.0.2.11',?)""", (utc_now().isoformat(),))
+        conn.execute("UPDATE action_outbox SET status='running' WHERE aggregate_id=?", (running,))
+
+    rows = {row["id"]:row for row in client.get("/api/v1/blacklist", headers=headers).json["data"]}
+    assert rows[local]["can_delete_local"] is True
+    assert rows[running]["can_delete_local"] is False
+    for entry in (mirrored, running):
+        response = client.delete(f"/api/v1/blacklist/{entry}/local", headers=headers, json={"reason": "test"})
+        assert response.status_code == 409
+    response = client.delete(f"/api/v1/blacklist/{local}/local", headers=headers, json={"reason": "test"})
+    assert response.json["data"]["cancelled_actions"] == 1
+    with db.connect() as conn:
+        assert conn.execute("SELECT status FROM action_outbox WHERE aggregate_id=?", (local,)).fetchone()[0] == "cancelled"
+        assert conn.execute("SELECT id FROM blacklist_entries WHERE id=?", (local,)).fetchone() is None
+        assert conn.execute("SELECT COUNT(*) FROM firewall_list_entries").fetchone()[0] == 1
+    assert add_black("192.0.2.10") != local
+
+
+def test_web_white_list_delete_preserves_device_mirror_and_allows_readding(tmp_path):
+    db = Database(tmp_path / "allowlist.db")
+    db.initialize()
+    client = create_app(FakeSettings(), db).test_client()
+    headers = {"Authorization": "Bearer test-secret"}
+    payload = {"network": "192.0.2.15", "reason": "fixture"}
+    result = client.post("/api/v1/whitelist", headers=headers, json=payload)
+    assert result.status_code == 201
+    entry = result.json["data"]["id"]
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO firewall_list_entries(id,list_type,direction,ip,synced_at)
+            VALUES('device-allow','whitelist','src','192.0.2.15',?)""", (utc_now().isoformat(),))
+    result = client.delete(f"/api/v1/whitelist/{entry}/local", headers=headers, json={"reason": "test"})
+    assert result.json["data"]["status"] == "deleted"
+    rows = client.get("/api/v1/whitelist", headers=headers).json["data"]
+    assert [(row["id"], row["origin"]) for row in rows] == [("device-allow", "firewall")]
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE action='delete_local' AND target_type='whitelist'").fetchone()[0] == 1
+    assert client.post("/api/v1/whitelist", headers=headers, json=payload).status_code == 201
+
+
 def test_async_discovery_is_scoped_and_saves_results(tmp_path,monkeypatch):
     import time
     monkeypatch.setattr('monitor.api.soc_features.ping',lambda *a,**kw:(True,0.0,1.0,'simulated'))
@@ -33,7 +189,7 @@ def test_async_discovery_is_scoped_and_saves_results(tmp_path,monkeypatch):
     db=Database(tmp_path/'async.db');db.initialize()
     app=create_app(FakeSettings(),db);client=app.test_client()
     headers={'Authorization':'Bearer test-secret'}
-    response=client.post('/api/v1/assets/discover',headers=headers,json={'async':True,'network':'172.16.20.0/30'})
+    response=client.post('/api/v1/assets/discover',headers=headers,json={'async':True,'network':'10.40.20.0/30'})
     assert response.status_code==202
     job_id=response.json['data']['id']
     for i in range(200):
@@ -91,7 +247,7 @@ def test_health_overview_and_auth(tmp_path):
     payload = brain.get_json()["data"]
     assert set(payload) == {
         "totals", "sources", "categories", "risks", "services", "hourly",
-        "geography", "hosts", "vpn_sessions", "vpn_status", "generated_at",
+        "geography", "hosts", "vpn_sessions", "vpn_status", "vpn_traffic", "generated_at",
     }
     assert payload["totals"]["events_24h"] == 0
 
@@ -153,24 +309,24 @@ def test_network_inventory_updates_mac_and_physical_host_mapping(tmp_path):
     client = create_app(FakeSettings(), db).test_client()
     headers = {"Authorization": "Bearer test-secret", "X-Workspace-ID": "default"}
     created = client.post("/api/v1/assets", headers=headers, json={
-        "name": "一体化服务——测试", "asset_type": "virtual", "ip": "172.16.21.134",
+        "name": "示例虚拟机", "asset_type": "virtual", "ip": "10.40.21.134",
         "criticality": "medium", "reason": "测试资产",
     })
     assert created.status_code == 200
     response = client.post("/api/v1/assets/network-inventory", headers=headers, json={
-        "source": "核心交换机 ARP + 97机房资产表", "rows": [{
-            "ip": "172.16.21.134", "mac_address": "000c-2964-a1b9",
-            "physical_host_ip": "172.16.21.19", "vlan": "21", "interface": "Eth-Trunk2",
+        "source": "核心交换机 ARP + 示例机房资产表", "rows": [{
+            "ip": "10.40.21.134", "mac_address": "0200-0000-0001",
+            "physical_host_ip": "10.40.21.19", "vlan": "21", "interface": "Eth-Trunk2",
         }],
     })
     assert response.status_code == 200
     assert response.get_json()["data"]["matched_assets"] == 1
     with db.connect() as conn:
-        row = conn.execute("SELECT attributes_json FROM soc_assets WHERE ip='172.16.21.134'").fetchone()
-        inventory = conn.execute("SELECT * FROM asset_network_inventory WHERE ip='172.16.21.134'").fetchone()
+        row = conn.execute("SELECT attributes_json FROM soc_assets WHERE ip='10.40.21.134'").fetchone()
+        inventory = conn.execute("SELECT * FROM asset_network_inventory WHERE ip='10.40.21.134'").fetchone()
     attrs = json.loads(row["attributes_json"])
-    assert attrs["mac_address"] == "00:0c:29:64:a1:b9"
-    assert attrs["physical_host_ip"] == "172.16.21.19"
+    assert attrs["mac_address"] == "02:00:00:00:00:01"
+    assert attrs["physical_host_ip"] == "10.40.21.19"
     assert inventory["vlan"] == "21" and inventory["interface"] == "Eth-Trunk2"
 
 
@@ -189,6 +345,39 @@ def test_notification_channel_secrets_are_encrypted_and_masked(tmp_path):
     with db.connect() as conn:
         stored = conn.execute("SELECT secret_encrypted FROM notification_channels").fetchone()[0]
     assert "qyapi.weixin.qq.com" not in stored
+
+
+def test_notification_channel_reports_save_and_provider_acceptance(tmp_path, monkeypatch):
+    from monitor.infrastructure.notifier import WeChatNotifier
+
+    db = Database(tmp_path / "notification-test.db")
+    db.initialize()
+    client = create_app(FakeSettings(), db).test_client()
+    headers = {"Authorization": "Bearer test-secret"}
+    path = "/api/v1/notification-channels/wechat"
+    sent = []
+    monkeypatch.setattr(WeChatNotifier, "send", lambda self, content: sent.append(content))
+    assert client.post(path + "/test").status_code == 401
+    assert client.post(path + "/test", headers=headers).status_code == 409
+    saved = client.put(path, headers=headers, json={
+        "enabled": True, "webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=mock",
+    })
+    assert saved.get_json()["data"]["updated_at"]
+    assert not sent
+    assert client.post(path + "/test", headers=headers).get_json()["data"]["status"] == "accepted"
+    assert len(sent) == 1
+    assert client.post(path + "/test", headers=headers).status_code == 429
+    assert len(sent) == 1
+    with db.transaction() as conn:
+        conn.execute("UPDATE audit_logs SET created_at='2000-01-01' WHERE action='test_send'")
+
+    def provider_failed(self, content):
+        raise RuntimeError(self.webhook)
+
+    monkeypatch.setattr(WeChatNotifier, "send", provider_failed)
+    failed = client.post(path + "/test", headers=headers)
+    assert failed.status_code == 502
+    assert "key=mock" not in failed.get_data(as_text=True)
 
 
 def test_ai_analysis_uses_aggregate_responses_payload(tmp_path, monkeypatch):
@@ -235,11 +424,13 @@ def test_dashboard_assets_are_packaged_and_csp_compatible(tmp_path):
     assert automation_css.status_code == automation_script.status_code == 200
     assert soc_css.status_code == soc_script.status_code == 200
     assert "\u5b89\u5168\u8fd0\u8425\u4e2d\u5fc3" in page.get_data(as_text=True)
-    assert '<script src="/dashboard.js?v=20261022-review1" defer></script>' in page.get_data(as_text=True)
-    assert client.get('/dashboard.js?v=20261022-review1').status_code == 200
-    assert '<script src="/dashboard-batch.js" defer></script>' in page.get_data(as_text=True)
-    assert '<script src="/automation.js" defer></script>' in page.get_data(as_text=True)
-    assert '<script src="/soc-features.js?v=20260916-backup1" defer></script>' in page.get_data(as_text=True)
+    assert '<script src="/dashboard.js?v=local-list-controls" defer></script>' in page.get_data(as_text=True)
+    assert '<link rel="stylesheet" href="/dashboard.css?v=notification-templates">' in page.get_data(as_text=True)
+    assert client.get('/dashboard.js?v=local-list-controls').status_code == 200
+    assert '<script src="/dashboard-batch.js?v=review-columns" defer></script>' in page.get_data(as_text=True)
+    assert '<script src="/automation.js?v=playbook-fields" defer></script>' in page.get_data(as_text=True)
+    assert '<script src="/soc-features.js?v=offline-geo-upload" defer></script>' in page.get_data(as_text=True)
+    assert '<link rel="stylesheet" href="/soc-features.css?v=log-source-registry">' in page.get_data(as_text=True)
     assert "reviewSelectAll" in page.get_data(as_text=True)
     assert "data-batch-review" in page.get_data(as_text=True)
     assert "<script>" not in page.get_data(as_text=True)
@@ -260,7 +451,7 @@ def test_dashboard_assets_are_packaged_and_csp_compatible(tmp_path):
     display_ui_fix = client.get("/display-ui-fix.js")
     assert display.status_code == screen.status_code == display_css.status_code == display_js.status_code == 200
     assert display_ui_fix.status_code == 200
-    assert '<script src="/display.js?v=20260913-wall2" defer></script>' in display.get_data(as_text=True)
+    assert '<script src="/display.js?v=vpn-tunnel-activity" defer></script>' in display.get_data(as_text=True)
     assert '<script src="/display-ui-fix.js" defer></script>' not in display.get_data(as_text=True)
     assert 'class="trend-bar"' in display_js.get_data(as_text=True)
     assert 'style=' not in display_js.get_data(as_text=True)
@@ -274,7 +465,7 @@ def test_attack_statistics_exclude_ignored_whitelist_events(tmp_path):
     now = utc_now().isoformat()
     with db.transaction() as conn:
         for event_id, raw_hash, ip in (("external", "hash-external", "203.0.113.8"),
-                                       ("internal", "hash-internal", "172.16.90.8")):
+                                       ("internal", "hash-internal", "10.40.90.8")):
             conn.execute(
                 """INSERT INTO security_events(
                     id,raw_hash,source,device_id,occurred_at,received_at,event_type,src_ip,
@@ -318,7 +509,7 @@ def test_pagination_metadata_validation_and_request_id(tmp_path):
     assert first.status_code == 200
     assert len(first.get_json()["data"]) == 2
     assert first.get_json()["meta"] == {
-        "request_id": "soc-console-123", "page": 1, "page_size": 2, "has_more": True,
+        "request_id": "soc-console-123", "page": 1, "page_size": 2, "has_more": True, "total": 3,
     }
     assert first.headers["X-Request-ID"] == "soc-console-123"
     second = client.get("/api/v1/whitelist?page=2&page_size=2", headers=headers)
@@ -423,10 +614,16 @@ def test_discovered_device_confirmation_and_quality_gate(tmp_path):
             VALUES('d1','203.0.113.8','pending','/logs/*.log',?,?, '{}',20,.95,.9)""", (now, now))
     client = create_app(FakeSettings(), db).test_client()
     headers = {"Authorization": "Bearer test-secret"}
+    assert client.get("/api/v1/discovered-devices", headers=headers).json["data"] == []
+    candidates = "/api/v1/discovered-devices/candidates"
+    assert client.get(candidates).status_code == 401
+    assert client.get(candidates, headers=headers).json["data"][0]["id"] == "d1"
     confirmed = client.post("/api/v1/discovered-devices/d1/confirm", headers=headers,
                             json={"parser": "huawei_ips", "device_name": "40.1 华为 WAF",
                                   "reason": "confirmed from sample"})
     assert confirmed.status_code == 200
+    assert client.get(candidates, headers=headers).json["data"] == []
+    assert client.get("/api/v1/discovered-devices", headers=headers).json["data"][0]["status"] == "observing"
     promoted = client.post("/api/v1/discovered-devices/d1/promote", headers=headers,
                            json={"reason": "observation quality accepted"})
     assert promoted.status_code == 200
@@ -535,6 +732,25 @@ def test_alerts_include_location_destination_and_support_batch_status(tmp_path):
         assert conn.execute("SELECT COUNT(*) FROM soc_alerts WHERE status='closed'").fetchone()[0] == 2
         assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE target_type='alert'").fetchone()[0] == 2
 
+    alert_id = alerts[0]["id"]
+    investigation = f"/api/v1/alerts/{alert_id}/investigation"
+    assert client.get(investigation).status_code == 401
+    other = {**headers, "X-Workspace-ID": "another-workspace"}
+    assert client.get(investigation, headers=other).status_code == 404
+    assert client.post(investigation + "/notes", headers=other, json={"note": "blocked"}).status_code == 404
+    assert client.post(investigation + "/notes", headers=headers, json={"note": " "}).status_code == 400
+    assert client.post(investigation + "/notes", headers=headers, json={"note": "x" * 1001}).status_code == 400
+    response = client.post(investigation + "/notes", headers=headers, json={"note": "  已核对业务记录  "})
+    assert response.status_code == 200
+    result = client.get(investigation, headers=headers).get_json()["data"]
+    assert result["alert"]["status"] == "closed"
+    assert result["event"]["device_id"] == "waf-1"
+    assert result["decisions"][0]["reason"] == "detected"
+    assert [row["id"] for row in result["related_alerts"]] == [alerts[1]["id"]]
+    assert [row["action"] for row in result["history"]] == ["investigation_note", "status"]
+    assert result["history"][0]["reason"] == "已核对业务记录"
+    assert result["history"][1]["status"] == "closed"
+
 
 def test_brain_includes_observing_discovered_device_without_events(tmp_path):
     db = Database(tmp_path / "brain-discovery.db"); db.initialize()
@@ -542,10 +758,10 @@ def test_brain_includes_observing_discovered_device_without_events(tmp_path):
     with db.transaction() as conn:
         conn.execute(
             """INSERT INTO discovered_devices(id,source_ip,name,status,parser,source,parsed_count,
-               parse_success_rate,field_completeness,log_glob,first_seen_at,last_seen_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+               parse_success_rate,field_completeness,log_glob,first_seen_at,last_seen_at,confirmed_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             ("device-h3c", "192.0.2.21", "华三安全设备", "observing", "h3c_security",
-             "H3C_SECURITY", 300, 1.0, .75, "/home/syslog/192.0.2.21/*.log", timestamp, timestamp),
+             "H3C_SECURITY", 300, 1.0, .75, "/home/syslog/192.0.2.21/*.log", timestamp, timestamp, timestamp),
         )
     client = create_app(FakeSettings(), db).test_client()
     data = client.get("/api/v1/soc/brain", headers={"Authorization": "Bearer test-secret"}).get_json()["data"]
@@ -575,7 +791,7 @@ def test_managed_playbook_can_be_saved_and_replayed_safely(tmp_path):
         "analysis_only": True, "scanned": 0, "matched": 0, "match_rate": 0, "samples": []}
 
 
-def test_manual_blacklist_is_audited_and_rejects_whitelist_conflict(tmp_path):
+def test_manual_blacklist_is_audited_and_rejects_whitelist_conflict(tmp_path, monkeypatch):
     db = Database(tmp_path / "blacklist.db"); db.initialize()
     client = create_app(FakeSettings(), db).test_client()
     headers = {"Authorization": "Bearer test-secret"}
@@ -597,6 +813,123 @@ def test_manual_blacklist_is_audited_and_rejects_whitelist_conflict(tmp_path):
                            json={"ip": "198.51.100.9", "minutes": 60, "reason": "test"})
     assert conflict.status_code == 409
     assert conflict.get_json()["error"]["code"] == "WHITELIST_CONFLICT"
+    result = client.get("/api/v1/blacklist", headers=headers).json["data"]
+    assert result[0]["location"] == "INTERNAL"
+
+    from monitor.infrastructure.geolocation import GeoLocationService
+    monkeypatch.setattr(GeoLocationService, "lookup", lambda self, ip: "示例国家/示例城市")
+    assert client.post("/api/v1/blacklist", headers=headers,
+                       json={"ip": "8.8.4.4", "minutes": 60, "reason": "test location"}).status_code == 201
+    stamp = utc_now().isoformat()
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO firewall_list_entries(id,list_type,direction,ip,synced_at) VALUES(?,?,?,?,?)",
+                     ("mirror", "blacklist", "src", "8.8.4.4", stamp))
+    result = client.get("/api/v1/blacklist?q=示例城市", headers=headers).json["data"]
+    assert len(result) == 1 and result[0]["origin"] == "firewall"
+    assert result[0]["location"] == "示例国家/示例城市"
+
+
+def test_blacklist_sync_config_can_be_moved_without_secrets(tmp_path):
+    import yaml
+    from monitor.common.config import Settings
+
+    db = Database(tmp_path / "firewall-config.db")
+    db.initialize()
+    settings = Settings({"api": {"admin_token": "test-secret"}, "firewall": {
+        "host": "192.0.2.14", "port": 2200, "username": "reader", "password": "secret-placeholder",
+        "known_hosts": "/srv/private/known_hosts", "mode": "live",
+    }}, tmp_path / "config/base.yaml")
+    client = create_app(settings, db).test_client()
+    endpoint = "/api/v1/blacklist/sync-config"
+    assert client.get(endpoint).status_code == 401
+    document = client.get(endpoint, headers={"Authorization": "Bearer test-secret"}).json["data"]["configuration"]
+    result = yaml.safe_load(document)["firewall"]
+    assert result["host"] == "192.0.2.14" and result["port"] == 2200
+    assert result["mode"] == "disabled"
+    assert result["known_hosts"] == "./config/known_hosts"
+    assert "secret-placeholder" not in document
+
+
+def test_blacklist_sync_target_switch_discards_stale_snapshot_and_keeps_writes_disabled(tmp_path):
+    from monitor.common.config import Settings
+    from monitor.workers.firewall_sync_worker import sync_once
+
+    db = Database(tmp_path / "firewall-targets.db")
+    db.initialize()
+    settings = Settings({"api": {"admin_token": "test-secret"}, "firewall": {
+        "host": "192.0.2.14", "username": "reader", "mode": "disabled",
+        "sync_targets": [
+            {"id": "branch", "host": "192.0.2.16", "username": "reader", "known_hosts": "/keys/branch",
+             "password": "never-export-this", "allow_enforcement": True},
+            {"id": "mirror", "host": "192.0.2.17", "username": "reader", "known_hosts": "/keys/mirror"},
+        ],
+    }}, tmp_path / "config/base.yaml")
+    client = create_app(settings, db).test_client()
+    endpoint = "/api/v1/blacklist/sync-target"
+    headers = {"Authorization": "Bearer test-secret"}
+    baseline = client.get(endpoint, headers=headers).json["data"]
+    assert baseline["target"]["host"] == "192.0.2.14"
+    assert {item["id"] for item in baseline["enforcement_targets"]} == {"default", "branch"}
+    assert "never-export-this" not in str(baseline)
+    assert client.put(endpoint, json={"target_id": "branch"}).status_code == 401
+    assert client.put(endpoint, headers=headers, json={"enforcement_target_id": "mirror"}).status_code == 400
+    assert client.put(endpoint, headers=headers, json={"target_id": "unconfigured"}).status_code == 400
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO firewall_list_entries(id,list_type,direction,ip,synced_at)
+            VALUES('old-firewall','blacklist','src','192.0.2.3',?)""", (utc_now().isoformat(),))
+
+    class OldFirewall:
+        def list_items(self, kind):
+            if kind == "blacklist":
+                result = client.put(endpoint, headers=headers, json={
+                    "target_id": "branch", "enforcement_target_id": "branch"})
+                assert result.status_code == 200
+            return []
+
+    assert sync_once(db, OldFirewall(), "default") is None
+    assert client.get("/api/v1/blacklist", headers=headers).json["data"] == []
+    current = client.get(endpoint, headers=headers).json["data"]
+    assert current["target"]["host"] == current["enforcement"]["host"] == "192.0.2.16"
+    assert current["synchronization"]["status"] == "waiting"
+    assert current["enforcement"]["mode"] == "disabled"
+    settings.raw["firewall"]["mode"] = "live"
+    assert client.put(endpoint, headers=headers, json={"enforcement_target_id": "default"}).status_code == 409
+
+
+def test_web_firewall_devices_are_selectable_and_keep_credentials_private(tmp_path):
+    from paramiko import RSAKey
+    from monitor.common.config import Settings
+    from monitor.common.firewall_sync import enforcement_config, sync_password
+
+    db = Database(tmp_path / "web-device.db")
+    db.initialize()
+    settings = Settings({"api": {"admin_token": "test-secret"}, "firewall": {"mode": "disabled"}},
+                       tmp_path / "config/base.yaml")
+    client = create_app(settings, db).test_client()
+    endpoint = "/api/v1/blacklist/firewall-devices"
+    headers = {"Authorization": "Bearer test-secret"}
+    key = RSAKey.generate(2048)
+    profile = {"name": "Portable Huawei", "host": "192.0.2.51", "port": 2222, "username": "reader",
+               "host_key": f"{key.get_name()} {key.get_base64()}", "password": "fixture-secret",
+               "allow_enforcement": True}
+    assert client.post(endpoint, headers=headers, json=profile, base_url="http://monitor.example",
+                       environ_overrides={"REMOTE_ADDR": "192.0.2.9"}).status_code == 403
+    assert client.post(endpoint, headers=headers, json={**profile, "host_key": "ssh-unknown AAAA"}).status_code == 400
+    created = client.post(endpoint, headers=headers, json=profile)
+    assert created.status_code == 200
+    device_id = created.json["data"]["id"]
+    assert b"fixture-secret" not in client.get(endpoint, headers=headers).data
+    assert client.put(endpoint + "/" + device_id, headers=headers, json={**profile, "host": "192.0.2.52"}).status_code == 400
+    target = "/api/v1/blacklist/sync-target"
+    assert client.put(target, headers=headers, json={"target_id": device_id, "enforcement_target_id": device_id}).status_code == 200
+    assert client.delete(endpoint + "/" + device_id, headers=headers).status_code == 409
+    with db.connect() as conn:
+        config = enforcement_config(settings, device_id, conn)
+        assert config["host"] == "192.0.2.51" and config["host_key"] == profile["host_key"]
+        assert sync_password(settings, config) == "fixture-secret"
+        assert "fixture-secret" not in conn.execute(
+            "SELECT value_json FROM runtime_settings WHERE name='firewall_web_profiles'").fetchone()[0]
+    assert client.get(target, headers=headers).json["data"]["enforcement"]["mode"] == "disabled"
 
 
 def test_display_overview_is_authenticated_and_sanitized(tmp_path):
@@ -605,10 +938,10 @@ def test_display_overview_is_authenticated_and_sanitized(tmp_path):
     with db.transaction() as conn:
         conn.execute(
             """INSERT INTO discovered_devices(id,source_ip,name,status,parser,source,parsed_count,
-               parse_success_rate,field_completeness,log_glob,first_seen_at,last_seen_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+               parse_success_rate,field_completeness,log_glob,first_seen_at,last_seen_at,confirmed_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             ("display-h3c", "192.0.2.21", "华三安全设备", "observing", "h3c_security",
-             "H3C_SECURITY", 300, 1.0, .75, "/home/syslog/192.0.2.21/*.log", timestamp, timestamp),
+             "H3C_SECURITY", 300, 1.0, .75, "/home/syslog/192.0.2.21/*.log", timestamp, timestamp, timestamp),
         )
     client = create_app(FakeSettings(), db).test_client()
     assert client.get("/api/v1/display/overview").status_code == 401

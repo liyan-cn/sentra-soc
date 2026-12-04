@@ -8,7 +8,7 @@ Self-hosted lightweight security operations platform. 基于 Monitor 3.0，保�
 
 <img width="2559" height="1347" alt="image" src="https://github.com/user-attachments/assets/da071565-5925-4651-8551-89a4020b66b8" />
 
-当前维护版本：**3.0.1** · [更新与升级说明](docs/release-3.0.1.md)
+版本变更和升级准备见 [CHANGELOG](CHANGELOG.md) 与 [安装指南](docs/installation.md)。
 
 轻量级、可自部署的安全监控与态势展示平台。集中处理设备日志、告警研判、VPN 活动和资产状态，适合单节点部署及二次开发。
 
@@ -50,6 +50,48 @@ docker compose up -d --build api action maintenance
 
 访问 **http://127.0.0.1:5001**，使用自己的令牌进入控制台；展示大屏地址为 `/display`。
 日志采集及 VPN 服务按需启用，详见[安装指南](docs/installation.md)。
+
+## Windows 本地预览
+
+安装项目依赖后，在项目根目录用 PowerShell 启动预览：
+
+```powershell
+.\.venv\Scripts\python.exe .\tools\preview_dashboard.py
+```
+
+打开 [数智中心](http://127.0.0.1:5081/) 或 [展示大屏](http://127.0.0.1:5081/display)，使用终端显示的临时访问令牌。直接双击 HTML 文件会跳过本地服务，页面无法加载样式、脚本和图表数据。预览使用临时空数据库。
+
+如果浏览器访问本地预览端口超时，可导出带样式的数智中心离线页：
+
+```powershell
+.\.venv\Scripts\python.exe .\tools\preview_dashboard.py --offline .\Monitor3-offline.html
+```
+
+用浏览器打开导出的 HTML。离线页仅供查看布局，不连接监控服务。
+
+## VMware Workstation 自动恢复
+
+在资产管理中为虚拟机启用持续存活监控、填写归属物理机 IP，并设置设备单独的持续离线提醒或工作空间的统一提醒。然后由管理员打开同一资产行里「下线提醒」旁的「VMware 恢复」，按设备启用。
+
+管理员可以在弹窗内选择「配置宿主机」，填写 Windows 账号和密码、VMX 路径及 PEM 格式的 WinRM 信任证书。凭据经 HTTPS 或本机 SSH 隧道提交后加密保存，使用宿主机的内网 IPv4 和 VMware Workstation 默认安装路径。如果使用本机隧道，将本机端口转发到 Monitor 服务的 Web 端口，并用 `http://127.0.0.1:本机端口` 打开页面。保存后需单独点击「启用自动恢复」。
+
+在 Monitor 3.0 的部署环境安装可选依赖 `monitor3[vmware-recovery]`。在服务使用的配置中为实际目标填写以下字段。Windows 端使用可访问对应虚拟机文件、能查看该虚拟机运行状态的专用账号。WinRM 使用 HTTPS，宿主机证书须与连接地址匹配。
+
+```yaml
+vmware_recovery:
+  enabled: true
+  targets:
+    "192.0.2.51":
+      host_ip: "192.0.2.10"
+      endpoint: "https://vmhost.example.test:5986/wsman"
+      username: 'VMHOST\vm-service'
+      password_env: "MONITOR_VMWARE_VMHOST_PASSWORD"
+      ca_bundle: "/etc/monitor3/vmware-ca.pem"
+      vmrun: 'C:\Program Files (x86)\VMware\VMware Workstation\vmrun.exe'
+      vmx: 'D:\VMs\example\example.vmx'
+```
+
+在 API 和动作服务使用的受保护环境文件中设置对应的密码变量，并让服务重新加载配置。界面只保存启用状态和绑定标识。监控继续使用原有探测及离线判定，达到提醒条件后每次离线最多提交一次恢复操作。已运行的虚拟机执行软重启，已关闭的虚拟机执行启动。执行响应超时或失败时，请在 VMware 恢复窗口查看记录并核对虚拟机实际状态。
 
 ## 项目结构
 

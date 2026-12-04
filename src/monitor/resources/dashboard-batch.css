@@ -13,6 +13,31 @@
 .review-toolbar b { color: var(--cyan); }
 .select-cell { width: 42px; text-align: center; }
 .select-cell input { width: 16px; height: 16px; margin: 0; accent-color: var(--cyan); }
+.asset-bulk-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(10, 23, 34, 0.72);
+  color: var(--muted);
+  font-size: 12px;
+}
+.asset-bulk-toolbar b { color: var(--cyan); }
+.asset-bulk-toolbar input, #assetSelectPage, .asset-select {
+  width: 16px;
+  height: 16px;
+  margin: 0 5px 0 0;
+  vertical-align: middle;
+  accent-color: var(--cyan);
+}
+.asset-bulk-toolbar .soc-muted { margin-left: auto; }
+.asset-bulk-toolbar .danger {
+  color: #fff;
+  background: rgba(255, 73, 103, 0.14);
+  border-color: rgba(255, 73, 103, 0.55);
+}
+.asset-bulk-toolbar .danger:disabled { opacity: .45; cursor: not-allowed; }
 @media (max-width: 760px) {
   .review-toolbar { align-items: stretch; flex-direction: column; }
   .review-toolbar > div { flex-wrap: wrap; }

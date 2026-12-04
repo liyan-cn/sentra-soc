@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import ipaddress
 import re
 import time
@@ -36,6 +37,38 @@ class HuaweiFirewallClient:
             raise ValueError("list_type must be blacklist or whitelist")
         output = self._commands([f"display firewall {list_type} item"])[0]
         return self.parse_list_output(output, list_type)
+
+    def verified_items(self, list_type: str) -> list[dict]:
+        if list_type not in {"blacklist", "whitelist"}:
+            raise ValueError("unsupported firewall list")
+        output = self._commands([f"display firewall {list_type} item"])[0]
+        return self._verified_list_output(output, list_type)
+
+    def _verified_list_output(self, output, list_type):
+        rows = self.parse_list_output(output, list_type)
+        count = re.search(r"(?mi)^\s*Total\s*[:：]\s*(\d+)\b", output)
+        if count is None or int(count[1]) != len(rows):
+            raise ExternalServiceError("设备返回的名单条数与解析结果不一致，无法核实名单")
+        return rows
+
+    def write_list_item(self, list_type: str, ip: str, *, remove=False, minutes=None, description=""):
+        if list_type not in {"blacklist", "whitelist"}:
+            raise ValueError("unsupported firewall list")
+        address = str(ipaddress.IPv4Address(ip))
+        command = f"firewall {list_type} item source-ip {address}"
+        if remove:
+            command = f"undo {command}"
+        elif list_type == "blacklist":
+            if minutes is not None:
+                if type(minutes) is not int or not 1 <= minutes <= 525600:
+                    raise ValueError("invalid duration")
+                command += f" timeout {minutes}"
+            if description:
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", description):
+                    raise ValueError("invalid device description")
+                command += f" description {description}"
+        output = self._commands(["system-view", command, f"display firewall {list_type} item"])[-1]
+        return self._verified_list_output(output, list_type)
 
     @staticmethod
     def parse_list_output(output: str, list_type: str) -> list[dict]:
@@ -84,7 +117,13 @@ class HuaweiFirewallClient:
             raise ExternalServiceError("paramiko is required for the Huawei firewall provider") from exc
         client = paramiko.SSHClient()
         known_hosts = self.config.get("known_hosts")
-        if known_hosts:
+        if self.config.get("origin") == "web":
+            key_type, encoded = self.config["host_key"].split()
+            key = paramiko.PKey.from_type_string(key_type, base64.b64decode(encoded, validate=True))
+            host = self.config["host"]
+            port = int(self.config.get("port", 22))
+            client.get_host_keys().add(host if port == 22 else f"[{host}]:{port}", key.get_name(), key)
+        elif known_hosts:
             client.load_host_keys(known_hosts)
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
         try:

@@ -9,6 +9,13 @@ from monitor.parsers import get_parser
 from monitor.common.errors import IgnoredLog
 
 
+CONFIGURED_DISCOVERY = "(confirmed_at IS NOT NULL OR promoted_at IS NOT NULL)"
+VISIBLE_DISCOVERY = """NOT EXISTS (
+    SELECT 1 FROM runtime_settings AS ls, json_each(ls.value_json,'$.ignored_discovery') AS ignored
+    WHERE ls.name='log_inputs' AND ignored.value=discovered_devices.source_ip
+)"""
+
+
 PARSER_SOURCES = {
     "huawei_waf": "HUAWEI_WAF",
     "huawei_ips": "HUAWEI_IPS",

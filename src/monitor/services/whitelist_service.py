@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import ipaddress
+import json
+from datetime import datetime, timedelta
+
+from monitor.common.firewall_sync import DEFAULT_SYNC_TARGET, ENFORCEMENT_SETTING, SYNC_SETTING
 
 
 def find_whitelist_match(conn, ip: str, now_iso: str):
@@ -18,5 +22,16 @@ def find_whitelist_match(conn, ip: str, now_iso: str):
             continue
         if address.version == network.version and address in network and network.prefixlen > best_prefix:
             best, best_prefix = row, network.prefixlen
-    return best
+    if best:
+        return best
+    sync_cutoff = (datetime.fromisoformat(now_iso) - timedelta(minutes=5)).isoformat()
+    default = json.dumps(DEFAULT_SYNC_TARGET)
+    return conn.execute(
+        """SELECT id,ip AS network,reason,expires_at FROM firewall_list_entries
+           WHERE list_type='whitelist' AND direction='src' AND ip=? AND lower(protocol)='any'
+             AND synced_at>=? AND permanent=1
+             AND COALESCE((SELECT value_json FROM runtime_settings WHERE name=?),?) =
+                 COALESCE((SELECT value_json FROM runtime_settings WHERE name=?),?) LIMIT 1""",
+        (str(address), sync_cutoff, SYNC_SETTING, default, ENFORCEMENT_SETTING, default),
+    ).fetchone()
 

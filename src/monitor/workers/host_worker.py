@@ -1,18 +1,25 @@
 from __future__ import annotations
 
 import concurrent.futures
+import logging
 import re
 import platform
 import socket
 import subprocess  # Used only with argument arrays and bounded execution; no shell.  # nosec B404
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 
 import yaml
 
 from monitor.common.logging import configure_logging
+from monitor.common.config import runtime_root
+from monitor.common.playbooks import PlaybookLoader
 from monitor.domain.models import utc_now
+from monitor.domain.playbook_engine import PlaybookEngine
+from monitor.services.event_service import EventService
+from monitor.services.notification_templates import payload as notification_payload, readable_time
+from monitor.services.offline_reminders import queue_offline_duration_reminders, resolve_due_reminders
 from .runtime import build_runtime, heartbeat, install_shutdown_handlers
 
 
@@ -46,9 +53,9 @@ def load_targets(settings, db=None) -> list[dict]:
     if hosts_file:
         path = Path(hosts_file)
         if not path.is_absolute():
-            path = settings.config_path.parent.parent / path
+            path = runtime_root(settings) / path
         document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        targets.extend(document.get("hosts", document if isinstance(document, list) else []))
+        targets.extend(document if isinstance(document, list) else document.get("hosts", []))
     unique = {}
     for target in targets:
         if not target.get("enabled", True):
@@ -60,6 +67,13 @@ def load_targets(settings, db=None) -> list[dict]:
                 "SELECT ip,name,asset_type,site,attributes_json FROM soc_assets "
                 "WHERE ip IS NOT NULL AND source='host-monitor'"
             ).fetchall()
+            orphan_hosts = conn.execute(
+                """SELECT h.ip FROM hosts h WHERE NOT EXISTS (
+                    SELECT 1 FROM soc_assets a WHERE a.ip=h.ip AND a.source='host-monitor'
+                )"""
+            ).fetchall()
+        for row in orphan_hosts:
+            unique.pop(row["ip"], None)
         for row in rows:
             attributes = json.loads(row["attributes_json"] or "{}")
             if attributes.get("monitor_enabled", True) is False:
@@ -124,8 +138,7 @@ def probe_target_evidence(target: dict, count: int, timeout_seconds: int,
     if not checks:
         return {"online": False, "loss_rate": loss, "latency_ms": latency,
                 "detail": "未配置有效探测方式", "icmp": None, "tcp": {}}
-    policy = str(probe.get("success_policy", "any"))
-    return {"online": all(checks) if policy == "all" else any(checks),
+    return {"online": any(checks),
             "loss_rate": loss, "latency_ms": latency, "detail": "；".join(details),
             "icmp": icmp_result, "tcp": tcp_results}
 
@@ -172,18 +185,6 @@ def _elapsed_seconds(start: str | None, end: str) -> float:
         return 0
 
 
-def _display_time(value: str | None) -> str:
-    if not value:
-        return "--"
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
-    except ValueError:
-        return value
-
-
 def _duration(start: str | None, end: str) -> str:
     try:
         delta = max(0, int((datetime.fromisoformat(end.replace("Z", "+00:00")) -
@@ -195,52 +196,73 @@ def _duration(start: str | None, end: str) -> str:
     return f"{hours}小时{minutes}分{seconds}秒" if hours else f"{minutes}分{seconds}秒"
 
 
-def format_transition_message(target: dict, status: str, checked_at: str,
-                              outage_started_at: str | None, outage_notified_at: str | None,
-                              evidence: dict, failure_rounds: int, recovery_rounds: int,
-                              failure_confirm_minutes: int = 0) -> str:
+def transition_fields(target: dict, status: str, checked_at: str,
+                      outage_started_at: str | None, outage_notified_at: str | None,
+                      evidence: dict, failure_rounds: int, recovery_rounds: int,
+                      failure_confirm_minutes: int = 0) -> dict:
     ip, name = target["ip"], target.get("name") or target["ip"]
     kind = target.get("kind", "vm")
     kind_label = {"site": "机房出口", "physical": "物理机", "virtual": "虚拟机",
                   "vm": "虚拟机", "network": "网络设备"}.get(kind, "服务器")
     icmp = evidence.get("icmp")
-    if icmp is None:
-        ping_line = "未启用"
-    else:
+    results = []
+    if icmp is not None:
         ping_line = "成功" if icmp["online"] else "失败"
         if icmp.get("loss_rate") is not None:
             ping_line += f"，丢包率 {icmp['loss_rate'] * 100:.0f}%"
         if icmp.get("latency_ms") is not None:
             ping_line += f"，平均延迟 {icmp['latency_ms']:.2f}ms"
-    tcp = evidence.get("tcp", {})
-    tcp_lines = []
-    for port, online in tcp.items():
+        results.append(f"ICMP / Ping：{ping_line}")
+    for port, online in evidence.get("tcp", {}).items():
         label = "SSH 22" if port == "22" else "RDP 3389" if port == "3389" else f"TCP {port}"
-        tcp_lines.append(f"【当前{label}】{'成功' if online else '失败'}")
-    common = [f"【资源名称】{name}", f"【资源类型】{kind_label}", f"【IP地址】{ip}"]
+        results.append(f"{label}：{'成功' if online else '失败'}")
+    details = []
     if kind in {"virtual", "vm"}:
-        common.append(f"【归属物理机IP】{target.get('physical_host_ip') or '未配置'}")
+        details.append(f"【归属物理机IP】{target.get('physical_host_ip') or '未配置'}")
     if target.get("mac_address"):
-        common.append(f"【MAC地址】{target['mac_address']}")
+        details.append(f"【MAC地址】{target['mac_address']}")
     if target.get("site"):
-        common.append(f"【所属机房】{target['site']}")
+        details.append(f"【所属机房】{target['site']}")
     if status == "offline":
-        lines = [f"🔴 {kind_label}掉线告警", *common,
-                 f"【故障开始】{_display_time(outage_started_at)}",
-                 f"【告警时间】{_display_time(checked_at)}"]
+        interval = f"{failure_confirm_minutes}分钟" if failure_confirm_minutes else f"{failure_rounds}轮"
+        condition = f"连续{interval}所有已配置探测均失败"
+        alert_at = checked_at
     else:
-        lines = [f"✅ {kind_label}恢复通知", *common,
-                 f"【故障开始】{_display_time(outage_started_at)}",
-                 f"【告警时间】{_display_time(outage_notified_at)}",
-                 f"【恢复时间】{_display_time(checked_at)}",
-                 f"【持续时间】{_duration(outage_started_at, checked_at)}"]
-    lines.extend([f"【当前Ping】{ping_line}", *tcp_lines,
-                  ((f"【告警条件】连续{failure_confirm_minutes}分钟所有已配置探测均失败"
-                    if failure_confirm_minutes else
-                    f"【告警条件】连续{failure_rounds}轮所有已配置探测均失败") if status == "offline"
-                   else f"【恢复条件】连续{recovery_rounds}轮至少一项探测成功"),
-                  "【监控系统】Monitor 3.0 主机在线监控"])
-    return "\n".join(lines)
+        condition = f"连续{recovery_rounds}轮至少一项探测成功"
+        alert_at = outage_notified_at
+    return {"name": name, "asset_type": kind_label, "ip": ip, "site": target.get("site") or "--",
+            "physical_host_ip": target.get("physical_host_ip") or "--", "mac_address": target.get("mac_address") or "--",
+            "asset_details": "\n".join(details), "offline_at": readable_time(outage_started_at),
+            "alert_at": readable_time(alert_at), "checked_at": readable_time(checked_at),
+            "duration": _duration(outage_started_at, checked_at), "condition": condition,
+            "probe_results": "\n".join(results) or "无探测明细", "playbook": "主机在线监控"}
+
+
+def queue_host_playbook(conn, engine, target, old, status, now, fields=None):
+    previous = old["status"] if old else None
+    if status == "offline" and should_notify_transition(previous, status):
+        trigger, transition = "asset_offline", None
+    elif status == "online" and previous == "offline":
+        trigger, transition = "asset_online", "recovered"
+    elif status == "online" and (old is None or not old["last_probe_json"] or old["last_probe_json"] == "{}"):
+        trigger, transition = "asset_online", "initial"
+    else:
+        return False
+    match = engine.match_asset(trigger, target, transition)
+    if not match:
+        return False
+    playbook_id, reason = match["playbook"]["id"], match["action"]["reason"]
+    ip = target["ip"]
+    fields = fields or transition_fields(target, status, now, None, None, {}, 4, 2)
+    if transition == "initial":
+        fields = {**fields, "condition": "本轮至少一项探测成功"}
+    kind = "asset_recovered" if transition == "recovered" else trigger
+    dedup_key = f"{trigger.replace('_', '-')}:{ip}"
+    payload = {**notification_payload(kind, {**fields, "playbook": reason}), "playbook_id": playbook_id, "trigger": trigger,
+               "dedup_key": dedup_key}
+    EventService._enqueue(conn, "NOTIFY", "playbook_notification", ip, payload,
+                          f"{dedup_key}:{now}", 50)
+    return True
 
 
 def run():
@@ -250,7 +272,14 @@ def run():
     count = int(host_cfg.get("ping_count", 4))
     timeout_seconds = int(host_cfg.get("ping_timeout_seconds", 2))
     loss_threshold = float(host_cfg.get("loss_threshold", 0.75))
+    playbooks = PlaybookLoader(settings, database=db)
+    logger = logging.getLogger("host-worker")
     while not stopping.is_set():
+        try:
+            engine = PlaybookEngine(playbooks.load())
+        except Exception:
+            logger.warning("Could not update online playbooks", exc_info=True)
+            engine = PlaybookEngine(playbooks.playbooks or [])
         targets = load_targets(settings, db)
         now = utc_now().isoformat()
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, max(1, len(targets)))) as pool:
@@ -260,12 +289,13 @@ def run():
         # through short collector bursts instead of letting a monitoring
         # cycle fail after the default retry window.
         with db.transaction(immediate=True, retries=8) as conn:
+            observations = {}
             for target, evidence in results:
                 online = bool(evidence["online"])
                 loss_rate, latency_ms, detail = evidence["loss_rate"], evidence["latency_ms"], evidence["detail"]
                 ip, name = target["ip"], target.get("name", "")
                 kind, site = target.get("kind", "vm"), target.get("site", "")
-                old = conn.execute("""SELECT status,consecutive_failures,consecutive_successes,
+                old = conn.execute("""SELECT status,consecutive_failures,consecutive_successes,last_probe_json,
                                    outage_started_at,outage_notified_at FROM hosts WHERE ip=?""", (ip,)).fetchone()
                 previous_status = old["status"] if old else None
                 failure_rounds = max(2, int(target.get("failures", 4)))
@@ -283,6 +313,7 @@ def run():
                     int(old["consecutive_successes"] or 0) if old else 0, online,
                     failure_rounds, recovery_rounds,
                     _elapsed_seconds(outage_started, now), confirm_minutes * 60 if confirm_minutes else None)
+                observations[ip] = (now, online, status)
                 notify_transition = should_notify_transition(previous_status, status)
                 if notify_transition and status == "offline":
                     outage_notified = now
@@ -304,16 +335,20 @@ def run():
                 conn.execute("""INSERT INTO host_checks(ip,checked_at,online,loss_rate,latency_ms,error)
                              VALUES(?,?,?,?,?,?)""",
                              (ip, now, int(online), loss_rate, latency_ms, None if online else detail))
-                if notify_transition:
-                    from monitor.services.event_service import EventService
-                    content = format_transition_message(target, status, now, outage_started,
-                                                        outage_notified, evidence,
-                                                        failure_rounds, recovery_rounds, confirm_minutes)
+                initial_online = status == "online" and (not old or not old["last_probe_json"] or old["last_probe_json"] == "{}")
+                fields = (transition_fields(target, status, now, outage_started, outage_notified, evidence,
+                                            failure_rounds, recovery_rounds, confirm_minutes)
+                          if notify_transition or initial_online else None)
+                notified_by_playbook = queue_host_playbook(conn, engine, target, old, status, now, fields)
+                if notify_transition and not notified_by_playbook:
+                    kind = "asset_offline" if status == "offline" else "asset_recovered"
                     EventService._enqueue(conn, "NOTIFY", "host", ip,
-                                          {"content": content},
+                                          notification_payload(kind, fields),
                                           f"host:{ip}:{status}:{outage_started or now}", 50)
                 if status == "online":
                     conn.execute("UPDATE hosts SET outage_started_at=NULL,outage_notified_at=NULL WHERE ip=?", (ip,))
+            resolve_due_reminders(conn, observations)
+            queue_offline_duration_reminders(conn, observations)
         heartbeat(db, "host-worker", details={"targets": len(targets)})
         stopping.wait(float(settings.section("workers").get("host_interval_seconds", 120)))
 

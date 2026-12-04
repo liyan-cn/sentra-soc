@@ -5,10 +5,12 @@ import json
 import uuid
 from datetime import timedelta
 
+from monitor.common.firewall_sync import DEFAULT_SYNC_TARGET, FIREWALL_ACTIONS, selected_enforcement_target_id
 from monitor.domain.models import DecisionType, PolicyDecision, SecurityEvent, utc_now
 from monitor.domain.policy_engine import EvaluationContext, PolicyEngine
 from monitor.domain.playbook_engine import PlaybookContext, PlaybookEngine
 from monitor.repositories.event_repository import EventRepository
+from monitor.services.notification_templates import payload as notification_payload, readable_time
 from monitor.services.whitelist_service import find_whitelist_match
 
 
@@ -34,11 +36,20 @@ class EventService:
                 return None
             whitelist = find_whitelist_match(conn, event.src_ip, now.isoformat())
             if whitelist:
+                rule_id = "observation-mode" if self.observation_only else f"whitelist:{whitelist['id']}"
                 decision = PolicyDecision(
-                    event.id, DecisionType.IGNORE, f"whitelist:{whitelist['id']}",
+                    event.id, DecisionType.OBSERVE, rule_id,
                     f"matched {whitelist['network']}: {whitelist['reason'] or 'no reason'}", 1, location,
                 )
                 EventRepository.save_decision(conn, decision)
+                if not self.observation_only:
+                    automation = self.playbook_engine.match_event(
+                        event, PlaybookContext(decision.decision.value, 1, location,
+                                               tuple((threat or {}).get("tags", [])),
+                                               int((threat or {}).get("confidence", 0)), decision.rule_id),
+                        "whitelist_alert_created")
+                    if automation:
+                        self._close_whitelist_alert(conn, event, automation, whitelist, now.isoformat())
                 return decision
             count = EventRepository.window_count(conn, event, since)
             if self.observation_only:
@@ -48,7 +59,16 @@ class EventService:
                 EventRepository.save_decision(conn, decision)
                 return decision
             decision = self._decide(event, rule, count, location, threat or {})
+            review_guard = None
+            if decision.decision == DecisionType.BLOCK:
+                review_guard = self.playbook_engine.match_block_city(location)
+                if review_guard:
+                    playbook = review_guard["playbook"]
+                    reason = review_guard["action"]["reason"]
+                    decision = PolicyDecision(event.id, DecisionType.MANUAL_REVIEW,
+                                              "playbook:" + playbook["id"], reason, count, location)
             EventRepository.save_decision(conn, decision)
+            self._queue_event_notification(conn, event, decision, threat or {})
             if decision.decision == DecisionType.BLOCK:
                 expires = now + timedelta(minutes=decision.block_minutes)
                 blacklist_id = str(uuid.uuid4())
@@ -73,9 +93,10 @@ class EventService:
             elif decision.decision == DecisionType.MANUAL_REVIEW:
                 review_id = str(uuid.uuid4())
                 dedup = f"{event.src_ip}:{event.source}:{event.category}"
-                automation = self.playbook_engine.match_auto_close(event, PlaybookContext(
+                automation = None if review_guard else self.playbook_engine.match_event(event, PlaybookContext(
                     decision.decision.value, count, location,
                     tuple((threat or {}).get("tags", [])), int((threat or {}).get("confidence", 0)),
+                    decision.rule_id,
                 ))
                 review_status = "auto_closed" if automation else "open"
                 resolution = automation["action"]["reason"] if automation else None
@@ -89,6 +110,15 @@ class EventService:
                     (review_id, dedup, event.id, event.src_ip, event.category, event.source, review_status,
                      count, decision.reason, resolution, now.isoformat(), now.isoformat(), closed_at),
                 )
+                if review_guard:
+                    case = conn.execute("""SELECT id FROM review_cases WHERE dedup_key=?
+                        AND status IN ('open','claimed')""", (dedup,)).fetchone()
+                    conn.execute("""INSERT INTO playbook_executions
+                        (id,playbook_id,playbook_version,event_id,review_id,action_type,status,reason,details_json,created_at)
+                        VALUES(?,?,?,?,?,'require_review','succeeded',?,?,?)""",
+                        (str(uuid.uuid4()), review_guard["playbook"]["id"], self.playbook_version, event.id,
+                         case["id"], decision.reason, json.dumps({"location": location}, ensure_ascii=False),
+                         now.isoformat()))
                 if automation:
                     playbook = automation["playbook"]
                     conn.execute(
@@ -106,6 +136,59 @@ class EventService:
                          json.dumps({"status": "auto_closed"}, ensure_ascii=False), "system", now.isoformat()),
                     )
             return decision
+
+    def _queue_event_notification(self, conn, event, decision, threat):
+        context = PlaybookContext(decision.decision.value, decision.window_count, decision.location,
+                                  tuple(threat.get("tags", [])), int(threat.get("confidence", 0)), decision.rule_id)
+        match = None
+        if decision.decision != DecisionType.IGNORE:
+            match = self.playbook_engine.match_event(event, context, "alert_created")
+        if not match:
+            match = self.playbook_engine.match_event(event, context, "event_received")
+        if not match and decision.decision != DecisionType.NOTIFY:
+            return
+        playbook = match["playbook"] if match else {}
+        trigger = playbook.get("trigger")
+        kind = "security_alert" if trigger == "alert_created" else "security_event"
+        reason = match["action"]["reason"] if match else decision.reason
+        values = {"source": event.source[:80], "device_id": event.device_id, "category": event.category[:120],
+                  "severity": event.severity, "decision": decision.decision.value, "src_ip": event.src_ip,
+                  "dst_ip": event.dst_ip or "--", "reason": reason[:160], "location": decision.location,
+                  "occurred_at": readable_time(event.occurred_at), "received_at": readable_time(event.received_at)}
+        dedup = f"security:{playbook.get('id', decision.rule_id)}:{event.source}:{event.src_ip}:{event.category}"
+        if playbook.get("notification_group") == "device_decision":
+            group = json.dumps([playbook["id"], event.device_id, decision.decision.value], ensure_ascii=False)
+            dedup = f"security:device_decision:{group}"
+        payload = {**notification_payload(kind, values), "dedup_key": dedup,
+                   "playbook_id": playbook.get("id"), "trigger": trigger}
+        self._enqueue(conn, "NOTIFY", "playbook_notification" if match else "policy_notification",
+                      event.id, payload, f"event-notify:{event.id}", 40)
+
+    def _close_whitelist_alert(self, conn, event, automation, whitelist, timestamp):
+        playbook_id = automation["playbook"]["id"]
+        actor = f"playbook:{playbook_id}"
+        reason = automation["action"]["reason"]
+        alert_id = f"alert-{event.id}"
+        closed = conn.execute(
+            """UPDATE soc_alerts SET status='closed',assignee=?,resolution=?,updated_at=?
+               WHERE id=? AND status='open'""", (actor, reason, timestamp, alert_id),
+        )
+        if not closed.rowcount:
+            return
+        details = {"alert_id": alert_id, "whitelist_id": whitelist["id"], "network": whitelist["network"],
+                   "status": "closed"}
+        encoded = json.dumps(details, ensure_ascii=False)
+        conn.execute(
+            """INSERT INTO playbook_executions
+               (id,playbook_id,playbook_version,event_id,action_type,status,reason,details_json,created_at)
+               VALUES(?,?,?,?,'close_alert','succeeded',?,?,?)""",
+            (str(uuid.uuid4()), playbook_id, self.playbook_version, event.id, reason, encoded, timestamp),
+        )
+        conn.execute(
+            """INSERT INTO audit_logs(actor,action,target_type,target_id,reason,after_json,source_ip,created_at)
+               VALUES(?,'auto_close','alert',?,?,?,'system',?)""",
+            (actor, alert_id, reason, encoded, timestamp),
+        )
 
     def _decide(self, event, rule, count, location, threat=None) -> PolicyDecision:
         if self.policy_engine:
@@ -130,6 +213,14 @@ class EventService:
     @staticmethod
     def _enqueue(conn, action_type, aggregate_type, aggregate_id, payload, key, priority=0):
         now = utc_now().isoformat()
+        if action_type in FIREWALL_ACTIONS and aggregate_type == "blacklist":
+            entry = conn.execute("""SELECT actual_firewall_target,actual_state,confirmed_expires_at
+                FROM blacklist_entries WHERE id=?""", (aggregate_id,)).fetchone()
+            target_id = selected_enforcement_target_id(conn)
+            if entry and (action_type == "UNBLOCK" or (entry["confirmed_expires_at"] or "") > now):
+                if entry["actual_firewall_target"] is not None or entry["actual_state"] == "blocked":
+                    target_id = entry["actual_firewall_target"] or DEFAULT_SYNC_TARGET
+            payload = {**payload, "firewall_target": target_id}
         conn.execute(
             """INSERT OR IGNORE INTO action_outbox
             (id,action_type,aggregate_type,aggregate_id,payload_json,idempotency_key,status,priority,available_at,created_at,updated_at)

@@ -4,6 +4,11 @@ Monitor 3.0 首先加载 wheel 内置的安全默认值，再递归合并 `MONIT
 因此生产配置只需要声明与默认值不同的部分，新版本增加默认字段时无需复制整份 `base.yaml`。
 字典按字段合并，列表（例如 `devices`、`hosts` 和通知 `channels`）整体替换。
 
+仅安装 wheel 时，数据默认存放在当前账户的 `~/.monitor3/`，策略使用 wheel 内置规则。
+设置 `MONITOR_ROOT` 可固定运行根目录。显式指定的绝对路径优先，已有 `config/` 布局沿用原来的解析方式。
+`MONITOR_DATA_DIR` 可移动默认数据目录和随目录保存的默认数据库。需要独立指定数据库位置时使用 `MONITOR_DB_PATH`。
+相对的 `MONITOR_CONFIG` 和 `MONITOR_DEVICES_CONFIG` 路径基于 `MONITOR_ROOT`，未设置时基于启动目录。
+
 Linux 部署可以复制 `config/production.yaml.example` 到 `/etc/monitor3/production.yaml`，再设置：
 
 ```bash

@@ -25,9 +25,30 @@ def playbook(enabled=True):
 def test_engine_matches_explicit_low_risk_playbook_only():
     engine = PlaybookEngine([playbook()])
     context = PlaybookContext("MANUAL_REVIEW", 10, "UNKNOWN")
-    assert engine.match_auto_close(event(), context)["playbook"]["id"] == "close-health"
-    assert engine.match_auto_close(event(severity="high"), context) is None
-    assert engine.match_auto_close(event(), PlaybookContext("MANUAL_REVIEW", 21)) is None
+    assert engine.match_event(event(), context)["playbook"]["id"] == "close-health"
+    assert engine.match_event(event(severity="high"), context) is None
+    assert engine.match_event(event(), PlaybookContext("MANUAL_REVIEW", 21)) is None
+
+
+def test_chengdu_block_rule_keeps_events_and_requires_manual_review(tmp_path):
+    db = Database(tmp_path / "regional-review.db")
+    db.initialize()
+    rule = {"id": "review-block-chengdu", "enabled": True, "trigger": "block_proposed",
+            "match": {"location_city": ["成都", "Chengdu"]},
+            "actions": [{"type": "require_review", "reason": "成都源 IP 转人工研判"}]}
+    PlaybookLoader._validate([rule])
+    with pytest.raises(ConfigError):
+        PlaybookLoader._validate([{**rule, "match": {}}])
+    worker = EventService(db, {"defaults": {"block_threshold": 1, "warn_threshold": 1}},
+                          playbooks=[rule, playbook()])
+    for location in ("中国/四川/成都市", "China/Sichuan/Chengdu City"):
+        assert worker.submit(event(category=location), location).decision == DecisionType.MANUAL_REVIEW
+    assert worker.submit(event(category="other-city"), "中国/四川/绵阳市").decision == DecisionType.BLOCK
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM security_events").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM review_cases WHERE status='open'").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM playbook_executions WHERE action_type='require_review'").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM action_outbox WHERE action_type='BLOCK'").fetchone()[0] == 1
 
 
 def test_auto_close_is_audited_without_enqueuing_enforcement(tmp_path):
@@ -57,3 +78,131 @@ def test_loader_rejects_match_all_auto_close(tmp_path):
 
     with pytest.raises(ConfigError):
         PlaybookLoader(Settings()).load()
+
+
+def test_whitelist_playbook_keeps_event_and_closes_only_whitelisted_alert(tmp_path):
+    from monitor.api.app import create_app
+    from monitor.common.config import Settings
+    from monitor.domain.models import utc_now
+
+    db = Database(tmp_path / "whitelist.db")
+    db.initialize()
+    settings = Settings({"api": {"admin_token": "playbook-test-token"}}, tmp_path / "config/base.yaml")
+    loader = PlaybookLoader(settings, database=db)
+    rules = {"defaults": {"warn_threshold": 1, "block_threshold": 1}}
+    worker = EventService(db, rules, playbooks=loader.load(), playbook_version=loader.version)
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO whitelist_entries(network,reason,created_at) VALUES(?,?,?)",
+                     ("203.0.113.8/32", "trusted source", utc_now().isoformat()))
+    trusted = event(category="whitelisted")
+    assert worker.submit(trusted, "known").decision == DecisionType.OBSERVE
+    assert worker.submit(trusted, "known") is None
+    outside = event(category="outside")
+    outside.src_ip = "203.0.113.9"
+    observing = EventService(db, rules, playbooks=loader.playbooks, observation_only=True)
+    assert observing.submit(outside, "known").decision == DecisionType.OBSERVE
+    assert observing.submit(event(category="observing"), "known").decision == DecisionType.OBSERVE
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM security_events").fetchone()[0] == 3
+        alerts = dict(conn.execute("SELECT title,status FROM soc_alerts"))
+        assert alerts == {"whitelisted": "closed", "outside": "open", "observing": "open"}
+        assert conn.execute("SELECT COUNT(*) FROM action_outbox").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM review_cases").fetchone()[0] == 0
+        assert tuple(conn.execute("SELECT action_type,status FROM playbook_executions").fetchone()) == ("close_alert", "succeeded")
+        assert conn.execute("SELECT target_type FROM audit_logs").fetchone()[0] == "alert"
+    response = create_app(settings, db).test_client().post(
+        "/api/v1/playbooks/replay", headers={"Authorization": "Bearer playbook-test-token"},
+        json={"id": "close-whitelisted-source-alert"})
+    assert response.json["data"]["matched"] == 1
+
+
+def test_security_notification_playbooks_keep_event_and_alert_and_queue_once(tmp_path):
+    import json
+    from monitor.api.app import create_app
+    from monitor.common.config import Settings
+    from monitor.workers.action_worker import claim, finish
+
+    db = Database(tmp_path / "notification.db")
+    db.initialize()
+    event_rule = {"id": "test-event", "enabled": True, "trigger": "event_received",
+                  "match": {"severity": ["high"]}, "actions": [{"type": "notify", "reason": "event rule"}]}
+    alert_rule = {**event_rule, "id": "test-alert", "trigger": "alert_created",
+                  "actions": [{"type": "notify", "reason": "alert rule"}]}
+    PlaybookLoader._validate([event_rule, alert_rule])
+    worker = EventService(db, {}, playbooks=[event_rule, alert_rule])
+    item = event(category="high-risk", severity="high")
+    assert worker.submit(item).decision == DecisionType.OBSERVE
+    assert worker.submit(item) is None
+    assert worker.submit(event(category="low-risk")).decision == DecisionType.OBSERVE
+    action = claim(db, "fake-notifier", 60)
+    assert action["action_type"] == "NOTIFY"
+    payload = json.loads(action["payload_json"])
+    assert payload["playbook_id"] == "test-alert" and "alert rule" in payload["content"]
+    assert claim(db, "fake-notifier", 60) is None
+    assert finish(db, action, True)
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM soc_alerts WHERE status='open'").fetchone()[0] == 2
+        assert conn.execute("SELECT status FROM notification_logs").fetchone()[0] == "succeeded"
+    settings = Settings({"api": {"admin_token": "notification-test"}}, tmp_path / "config/base.yaml")
+    reply = create_app(settings, db).test_client().post(
+        "/api/v1/playbooks/replay", headers={"Authorization": "Bearer notification-test"},
+        json={"definition": alert_rule})
+    assert reply.json["data"]["matched"] == 1
+    assert claim(db, "fake-notifier", 60) is None
+
+
+def test_log_fields_match_identically_in_ingestion_and_replay(tmp_path):
+    import json
+    from monitor.api.app import create_app
+    from monitor.common.config import Settings
+
+    db = Database(tmp_path / "log-fields.db")
+    db.initialize()
+    sample = event(category="WEB攻击,漏洞利用", severity="high")
+    sample.dst_ip = "192.0.2.10"
+    sample.attributes["vendor_fields"] = {"action": "DENY", "dstPort": 443}
+    filters = [
+        {"field": "device_id", "op": "eq", "value": "waf-1"},
+        {"field": "dst_ip", "op": "cidr", "value": "192.0.2.0/24"},
+        {"field": "category", "op": "contains", "value": "漏洞利用"},
+        {"field": "attributes.vendor_fields.action", "op": "in", "value": ["deny", "blocked"]},
+        {"field": "attributes.vendor_fields.dstPort", "op": "gte", "value": 443},
+        {"field": "attributes.time_validation.status", "op": "eq", "value": "consistent"},
+        {"field": "received_at", "op": "eq", "value": sample.received_at.isoformat()},
+        {"field": "rule_id", "op": "eq", "value": "DPTECH_WAF"},
+    ]
+    definition = {"id": "attack-test", "enabled": True, "trigger": "event_received",
+                  "notification_group": "device_decision", "match": {"filters": filters},
+                  "actions": [{"type": "notify", "reason": "Web attack"}]}
+    PlaybookLoader._validate([definition])
+    settings = Settings({"api": {"admin_token": "notification-test"}}, tmp_path / "config/base.yaml")
+    client = create_app(settings, db).test_client()
+    headers = {"Authorization": "Bearer notification-test"}
+    assert any(item["field"] == "dst_ip" for item in
+               client.get("/api/v1/playbooks/fields", headers=headers).json["data"]["fields"])
+    assert client.put("/api/v1/playbooks/attack-test", headers=headers,
+                      json={"definition": definition}).status_code == 200
+    worker = EventService(db, {"defaults": {"warn_threshold": 1}}, playbooks=[definition])
+    assert worker.submit(sample).decision == DecisionType.MANUAL_REVIEW
+    worker.submit(event(category="no destination"))
+    replay = client.post("/api/v1/playbooks/replay", headers=headers,
+                         json={"definition": definition}).json["data"]
+    assert replay["matched"] == 1 and replay["samples"][0]["dst_ip"] == sample.dst_ip
+    with db.connect() as conn:
+        rows = conn.execute("SELECT payload_json FROM action_outbox WHERE action_type='NOTIFY'").fetchall()
+    assert len(rows) == 1
+    assert json.loads(rows[0][0])["dedup_key"] == 'security:device_decision:["attack-test", "waf-1", "MANUAL_REVIEW"]'
+
+
+@pytest.mark.parametrize("field,op,value", [
+    ("dst_ip", "cidr", "192.0.2.0/not-a-prefix"),
+    ("missing_operand", "eq", "bad"),
+    ("window_count", "gte", "1"),
+    ("occurred_at", "lte", "2026-12-03T00:00:00"),
+    ("attributes.*", "exists", True),
+])
+def test_reject_malformed_log_conditions(field, op, value):
+    definition = playbook()
+    definition["match"] = {"filters": [{"field": field, "op": op, "value": value}]}
+    with pytest.raises(ConfigError, match="第 1 条日志条件无效"):
+        PlaybookLoader._validate([definition])

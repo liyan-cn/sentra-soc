@@ -5,6 +5,7 @@ import os
 import time
 from pathlib import Path
 
+from monitor.common.log_inputs import is_canonical_log_file
 from monitor.domain.models import utc_now
 from monitor.plugins.contracts import RawRecord
 
@@ -19,11 +20,12 @@ class FileTailSource:
 
     def __init__(self, database, source_id: str, pattern: str, start_at_end: bool = False,
                  max_checkpoint_lag_seconds: int = 0, start_at_latest_file: bool = False,
-                 max_checkpoint_lag_bytes: int = 0):
+                 max_checkpoint_lag_bytes: int = 0, reject_symlinks: bool = False):
         self.db = database
         self.source_id = source_id
         self.pattern = pattern
         self.start_at_end = start_at_end
+        self.reject_symlinks = reject_symlinks
         # Read the newest rotation from its beginning. This is useful for a
         # low-volume audit stream where today's login record must be replayed,
         # while years of old rotations must not delay live monitoring.
@@ -47,7 +49,8 @@ class FileTailSource:
 
     def _files(self) -> list[str]:
         return sorted(
-            (path for path in glob.glob(self.pattern) if os.path.isfile(path)),
+            (path for path in glob.glob(self.pattern) if os.path.isfile(path)
+             and (not self.reject_symlinks or is_canonical_log_file(path))),
             key=lambda path: (os.path.getmtime(path), path),
         )
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import glob
 import hashlib
+import ipaddress
 import logging
 import os
 import re
@@ -10,8 +11,13 @@ import sqlite3
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
 from monitor.common.logging import configure_logging
+from monitor.common.log_inputs import (
+    InputSettingsReader, VPN_WINDOW_PRESETS, disabled_log_device, effective_input,
+    is_canonical_log_file, is_vpn_device, vpn_collection_seconds,
+)
 from monitor.domain.models import utc_now
 from monitor.plugins.builtins import create_registry
 from monitor.sources import FileTailSource
@@ -29,8 +35,42 @@ LOGOUT = re.compile(
     r"Client IP=(?P<ip>\d{1,3}(?:\.\d{1,3}){3}),.*?"
     r"Logout Reason=(?P<reason>[^)]+)", re.I)
 VPN_ACTIVITY = re.compile(
-    r"SESSION_(?:TEARDOWN|SETUP).*?SourceIP=(?P<vip>172\.16\.90\.\d+),.*?"
+    r"SESSION_(?:TEARDOWN|SETUP).*?SourceIP=(?P<vip>\d{1,3}(?:\.\d{1,3}){3}),.*?"
     r"UserName=(?P<user>[^,\s]+)", re.I)
+VPN_TUNNEL_FLOW = re.compile(
+    r"SESSION_(?:TEARDOWN|SETUP)\b.*?[(:,]\s*SourceIP\s*=\s*(\d{1,3}(?:\.\d{1,3}){3})\s*,"
+    r".*?,\s*PolicyName\s*=[^,;)]*SSLVPN", re.I)
+
+
+@lru_cache(maxsize=4)
+def parse_tunnel_network(value: str) -> ipaddress.IPv4Network:
+    return ipaddress.IPv4Network(value, strict=False)
+
+
+def configured_tunnel_network() -> ipaddress.IPv4Network:
+    return parse_tunnel_network(os.getenv("MONITOR_VPN_TUNNEL_NETWORK") or "10.40.90.0/24")
+
+
+def tunnel_address(value: str) -> str | None:
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ValueError:
+        return None
+    network = configured_tunnel_network()
+    if address in network and (network.prefixlen >= 31 or address not in
+                               (network.network_address, network.broadcast_address)):
+        return str(address)
+    return None
+
+
+def tunnel_flow_address(line: str) -> str | None:
+    match = VPN_TUNNEL_FLOW.search(line)
+    return tunnel_address(match[1]) if match else None
+
+
+def named_activity(line: str) -> re.Match | None:
+    match = VPN_ACTIVITY.search(line)
+    return match if match and tunnel_address(match["vip"]) else None
 
 
 def vpn_log_time(line: str) -> datetime:
@@ -38,7 +78,8 @@ def vpn_log_time(line: str) -> datetime:
     return syslog_time(line, reference=utc_now())
 
 
-def process_line(db, geo, device_id: str, line: str) -> None:
+def process_line(db, geo, device_id: str, line: str, *, notify_duplicates: bool = True, allow_legacy: bool = True) -> None:
+    device_scope = (device_id, allow_legacy)
     if match := LOGIN.search(line):
         user, ip, vip = (value.strip() for value in match.group("user", "ip", "vip"))
         login_at = vpn_log_time(line).isoformat()
@@ -54,13 +95,15 @@ def process_line(db, geo, device_id: str, line: str) -> None:
             if conn.execute("SELECT 1 FROM vpn_sessions WHERE session_key=?", (key,)).fetchone():
                 return
             if conn.execute("""SELECT 1 FROM vpn_sessions WHERE username=? AND virtual_ip=?
-                            AND session_origin='logout' AND logout_at>=? LIMIT 1""",
-                            (user, vip, login_at)).fetchone():
+                            AND session_origin='logout' AND logout_at>=?
+                            AND (device_id=? OR (device_id IS NULL AND ?)) LIMIT 1""",
+                            (user, vip, login_at, *device_scope)).fetchone():
                 return
             previous = conn.execute(
                 """SELECT id,client_ip,virtual_ip,login_at,location,last_seen_at,session_origin
                 FROM vpn_sessions
-                WHERE username=? AND status='active' ORDER BY login_at DESC LIMIT 1""", (user,)
+                WHERE username=? AND status='active' AND (device_id=? OR (device_id IS NULL AND ?))
+                ORDER BY login_at DESC LIMIT 1""", (user, *device_scope)
             ).fetchone()
             if (previous and previous["client_ip"] == ip and previous["virtual_ip"] == vip
                     and previous["login_at"] == login_at):
@@ -73,24 +116,25 @@ def process_line(db, geo, device_id: str, line: str) -> None:
                     and (previous["last_seen_at"] or previous["login_at"]) >= login_at):
                 conn.execute(
                     """UPDATE vpn_sessions SET client_ip=?,location=?,login_at=?,
-                    session_origin='audit+activity' WHERE id=?""",
-                    (ip, location, login_at, previous["id"]),
+                    session_origin='audit+activity',device_id=? WHERE id=?""",
+                    (ip, location, login_at, device_id, previous["id"]),
                 )
                 return
             if previous and previous["login_at"] > login_at:
                 return
             if previous:
                 conn.execute(
-                    "UPDATE vpn_sessions SET status='closed',logout_at=? WHERE username=? AND status='active'",
-                    (login_at, user),
+                    """UPDATE vpn_sessions SET status='closed',logout_at=?,device_id=?
+                    WHERE username=? AND status='active' AND (device_id=? OR (device_id IS NULL AND ?))""",
+                    (login_at, device_id, user, *device_scope),
                 )
             conn.execute(
                 """INSERT INTO vpn_sessions(id,session_key,username,client_ip,virtual_ip,login_at,
-                status,location,last_seen_at,session_origin)
-                VALUES(?,?,?,?,?,?,'active',?,?, 'login')""",
-                (str(uuid.uuid4()), key, user, ip, vip, login_at, location, login_at),
+                status,location,last_seen_at,session_origin,device_id)
+                VALUES(?,?,?,?,?,?,'active',?,?, 'login',?)""",
+                (str(uuid.uuid4()), key, user, ip, vip, login_at, location, login_at, device_id),
             )
-            if previous and (previous["client_ip"] != ip or previous["virtual_ip"] != vip):
+            if notify_duplicates and previous and (previous["client_ip"] != ip or previous["virtual_ip"] != vip):
                 from monitor.services.event_service import EventService
                 reason = "不同公网 IP 登录，疑似账号共享" if previous["client_ip"] != ip else "重复登录且旧会话未正常注销"
                 EventService._enqueue(
@@ -111,57 +155,62 @@ def process_line(db, geo, device_id: str, line: str) -> None:
             return
         with db.transaction(immediate=True, retries=8) as conn:
             conn.execute(
-                """UPDATE vpn_sessions SET status='closed',logout_at=?,session_origin='logout'
+                """UPDATE vpn_sessions SET status='closed',logout_at=?,session_origin='logout',device_id=?
                 WHERE username=? AND (client_ip=? OR client_ip='') AND virtual_ip=?
-                AND status='active' AND COALESCE(last_seen_at,login_at)<=?""",
-                (now, user, ip, vip, now),
+                AND status='active' AND COALESCE(last_seen_at,login_at)<=?
+                AND (device_id=? OR (device_id IS NULL AND ?))""",
+                (now, device_id, user, ip, vip, now, *device_scope),
             )
             # Keep an idempotent logout fence even if its login was never received.
             # Automatic inactivity expiry is not an explicit logout fence.
             logout_key = hashlib.sha256(f"logout:{device_id}:{user}:{vip}:{ip}:{now}".encode()).hexdigest()
             conn.execute("""INSERT OR IGNORE INTO vpn_sessions
                          (id,session_key,username,client_ip,virtual_ip,login_at,logout_at,
-                          status,location,last_seen_at,session_origin)
-                         VALUES(?,?,?,?,?,?,?,'closed','UNKNOWN',?,'logout')""",
-                         (str(uuid.uuid4()), logout_key, user, ip, vip, now, now, now))
-    elif "SSLVPN" in line.upper() and (match := VPN_ACTIVITY.search(line)):
+                          status,location,last_seen_at,session_origin,device_id)
+                         VALUES(?,?,?,?,?,?,?,'closed','UNKNOWN',?,'logout',?)""",
+                         (str(uuid.uuid4()), logout_key, user, ip, vip, now, now, now, device_id))
+    elif "SSLVPN" in line.upper() and (match := named_activity(line)):
         user, vip = (value.strip() for value in match.group("user", "vip"))
         user = user.removesuffix(".")
         seen_at = vpn_log_time(line).isoformat()
         key = hashlib.sha256(f"activity:{device_id}:{user}:{vip}".encode()).hexdigest()
         with db.transaction(immediate=True, retries=8) as conn:
             if conn.execute("""SELECT 1 FROM vpn_sessions WHERE username=? AND virtual_ip=?
-                            AND session_origin='logout' AND logout_at>=? LIMIT 1""",
-                            (user, vip, seen_at)).fetchone():
+                            AND session_origin='logout' AND logout_at>=?
+                            AND (device_id=? OR (device_id IS NULL AND ?)) LIMIT 1""",
+                            (user, vip, seen_at, *device_scope)).fetchone():
                 return
             login_session = conn.execute(
                 """SELECT id,client_ip,location FROM vpn_sessions
                 WHERE username=? AND virtual_ip=? AND status='active' AND client_ip<>''
                 AND session_origin IN ('login','audit+activity')
                 AND COALESCE(last_seen_at,login_at)>=? AND login_at<=?
+                AND (device_id=? OR (device_id IS NULL AND ?))
                 ORDER BY login_at DESC LIMIT 1""", (user, vip,
-                (vpn_log_time(line)-timedelta(minutes=10)).isoformat(),seen_at)).fetchone()
+                (vpn_log_time(line)-timedelta(minutes=10)).isoformat(),seen_at,*device_scope)).fetchone()
             if login_session:
-                conn.execute("UPDATE vpn_sessions SET last_seen_at=MAX(COALESCE(last_seen_at,login_at),?) WHERE id=?", (seen_at, login_session["id"]))
+                conn.execute("""UPDATE vpn_sessions SET last_seen_at=MAX(COALESCE(last_seen_at,login_at),?),
+                    device_id=? WHERE id=?""", (seen_at, device_id, login_session["id"]))
                 return
             previous = conn.execute(
                 """SELECT client_ip,location FROM vpn_sessions
                 WHERE username=? AND virtual_ip=? AND client_ip<>'' AND status='active'
                 AND session_origin IN ('login','audit+activity')
                 AND COALESCE(last_seen_at,login_at)>=? AND login_at<=?
+                AND (device_id=? OR (device_id IS NULL AND ?))
                 ORDER BY login_at DESC LIMIT 1""", (user, vip,
-                (vpn_log_time(line)-timedelta(minutes=10)).isoformat(),seen_at)).fetchone()
+                (vpn_log_time(line)-timedelta(minutes=10)).isoformat(),seen_at,*device_scope)).fetchone()
             public_ip = previous["client_ip"] if previous else ""
             location = previous["location"] if previous else "UNKNOWN"
             conn.execute(
                 """INSERT INTO vpn_sessions(id,session_key,username,client_ip,virtual_ip,login_at,
-                status,location,last_seen_at,session_origin)
-                VALUES(?,?,?,?,?,?,'active',?,?,'activity')
+                status,location,last_seen_at,session_origin,device_id)
+                VALUES(?,?,?,?,?,?,'active',?,?,'activity',?)
                 ON CONFLICT(session_key) DO UPDATE SET status='active',logout_at=NULL,session_origin='activity',
                 client_ip=excluded.client_ip,
-                location=excluded.location,
+                location=excluded.location,device_id=excluded.device_id,
                 last_seen_at=MAX(COALESCE(vpn_sessions.last_seen_at,vpn_sessions.login_at),excluded.last_seen_at)""",
-                (str(uuid.uuid4()), key, user, public_ip, vip, seen_at, location, seen_at),
+                (str(uuid.uuid4()), key, user, public_ip, vip, seen_at, location, seen_at, device_id),
             )
 
 def expire_stale_sessions(db, timeout_seconds: int) -> int:
@@ -201,26 +250,31 @@ def build_sources(db, device_id: str, device: dict) -> list[FileTailSource]:
         bool(device.get("start_at_end", True)),
         int(device.get("max_checkpoint_lag_seconds", 0)),
         max_checkpoint_lag_bytes=int(device.get("max_checkpoint_lag_bytes", 16 * 1024 * 1024)),
+        reject_symlinks=bool(device.get("paths_managed")),
     )]
     audit_glob = str(device.get("login_audit_glob", "")).strip()
-    if audit_glob and audit_glob != str(device["log_glob"]):
+    directory = os.path.dirname(str(device["log_glob"]))
+    nested_audit = os.path.join(directory, '%%01SSLVPN', '*.log')
+    if audit_glob != str(device["log_glob"]):
         sources.insert(0, FileTailSource(
-            db, f"vpn:{device_id}:login-audit", audit_glob,
+            db, f"vpn:{device_id}:login-audit", audit_glob or nested_audit,
             start_at_end=False,
             max_checkpoint_lag_seconds=int(device.get("audit_checkpoint_lag_seconds", 86400)),
             start_at_latest_file=True,
+            reject_symlinks=bool(device.get("paths_managed")),
         ))
-    if not audit_glob:
-        # Legacy VPN scripts use this sibling category directory. Keep an
-        # independent tail even if it is not populated yet; no remote probing.
-        legacy_glob = str(os.path.join(os.path.dirname(str(device['log_glob'])), '%%01SSLVPN', '*.log'))
-        sources.insert(0, FileTailSource(db, f'vpn:{device_id}:login-audit', legacy_glob,
-            start_at_end=False, start_at_latest_file=True, max_checkpoint_lag_seconds=86400))
+    if not audit_glob or audit_glob == nested_audit:
+        # Older collectors keep each day's SSLVPN audit beside hourly traffic logs.
+        flat_audit = os.path.join(directory, '*-%%01SSLVPN.log')
+        sources.insert(1, FileTailSource(db, f'vpn:{device_id}:login-audit-flat', flat_audit,
+            start_at_end=False, start_at_latest_file=True, max_checkpoint_lag_seconds=86400,
+            reject_symlinks=bool(device.get("paths_managed"))))
     return sources
 
 
 def reconcile_recent_audits(db, geo, device_id: str, pattern: str,
-                            max_files: int = 3, max_bytes: int = 64 * 1024 * 1024) -> int:
+                            max_files: int = 3, max_bytes: int = 64 * 1024 * 1024,
+                            reject_symlinks: bool = False, allow_legacy: bool = True) -> int:
     """Replay only recent login/logout audits from combined Huawei log files.
 
     Production rsyslog layouts often combine SSLVPN audits and session traffic
@@ -229,7 +283,8 @@ def reconcile_recent_audits(db, geo, device_id: str, pattern: str,
     startup and feed only audit records through the idempotent session logic.
     """
     paths = sorted(
-        (path for path in glob.glob(pattern) if os.path.isfile(path)),
+        (path for path in glob.glob(pattern) if os.path.isfile(path)
+         and (not reject_symlinks or is_canonical_log_file(path))),
         key=lambda path: (os.path.getmtime(path), path),
     )[-max(1, int(max_files)):]
     processed = 0
@@ -244,21 +299,26 @@ def reconcile_recent_audits(db, geo, device_id: str, pattern: str,
                     break
                 if b"USERLOGINSUCC" not in raw.upper() and b"USERLOGOUT" not in raw.upper():
                     continue
-                process_line(db, geo, device_id, raw.decode("utf-8", errors="replace"))
+                process_line(db, geo, device_id, raw.decode("utf-8", errors="replace"),
+                             notify_duplicates=False, allow_legacy=allow_legacy)
                 processed += 1
     return processed
 
 
 def reconcile_recent_activity(db, geo, device_id: str, pattern: str, timeout_seconds: int,
-                              max_files: int = 3, max_bytes: int = 64 * 1024 * 1024) -> int:
+                              max_files: int = 3, max_bytes: int = 64 * 1024 * 1024,
+                              reject_symlinks: bool = False, allow_legacy: bool = True) -> int:
     """Rebuild live VPN presence from a bounded tail after an outage/restart."""
     paths = sorted(
-        (path for path in glob.glob(pattern) if os.path.isfile(path)),
+        (path for path in glob.glob(pattern) if os.path.isfile(path)
+         and (not reject_symlinks or is_canonical_log_file(path))),
         key=lambda path: (os.path.getmtime(path), path),
     )[-max(1, int(max_files)):]
-    cutoff = utc_now() - timedelta(seconds=max(60, int(timeout_seconds)))
+    now = utc_now()
+    cutoff = now - timedelta(seconds=max(60, int(timeout_seconds)))
     processed = 0
     latest_activity = {}
+    tunnel_activity = {}
     for path in paths:
         size = os.path.getsize(path)
         with open(path, "rb") as stream:
@@ -269,43 +329,72 @@ def reconcile_recent_activity(db, geo, device_id: str, pattern: str, timeout_sec
                 if not raw.endswith(b"\n"):
                     break
                 # Replay logout fences as well as activity, in file order.
-                if b"USERLOGOUT" in raw.upper():
-                    process_line(db, geo, device_id, raw.decode("utf-8", errors="replace"))
+                upper = raw.upper()
+                if b"USERLOGOUT" in upper or b"USERLOGINSUCC" in upper:
+                    audit = raw.decode("utf-8", errors="replace")
+                    if b"USERLOGOUT" in upper or cutoff <= vpn_log_time(audit) <= now + timedelta(seconds=60):
+                        process_line(db, geo, device_id, audit, notify_duplicates=False, allow_legacy=allow_legacy)
                     continue
-                if b"SSLVPN" not in raw.upper() or not VPN_ACTIVITY.search(
-                        raw.decode("utf-8", errors="replace")):
+                if b"SSLVPN" not in upper:
                     continue
                 line = raw.decode("utf-8", errors="replace")
-                seen_at = vpn_log_time(line)
-                if seen_at < cutoff:
+                match = named_activity(line)
+                tunnel_ip = tunnel_flow_address(line)
+                if not match and not tunnel_ip:
                     continue
-                match = VPN_ACTIVITY.search(line)
-                key = match.group('user', 'vip')
-                if key not in latest_activity or seen_at > latest_activity[key][0]:
-                    latest_activity[key] = (seen_at, line)
+                seen_at = vpn_log_time(line)
+                if not cutoff <= seen_at <= now + timedelta(seconds=60):
+                    continue
+                if match:
+                    key = match.group('user', 'vip')
+                    if key not in latest_activity or seen_at > latest_activity[key][0]:
+                        latest_activity[key] = (seen_at, line)
+                if tunnel_ip:
+                    tunnel_activity[tunnel_ip] = max(tunnel_activity.get(tunnel_ip, cutoff), seen_at)
                 processed += 1
     for _, line in sorted(latest_activity.values()):
-        process_line(db, geo, device_id, line)
+        process_line(db, geo, device_id, line, allow_legacy=allow_legacy)
+    with db.transaction(immediate=True) as conn:
+        conn.execute("DELETE FROM vpn_tunnel_activity WHERE last_seen_at<?", (cutoff.isoformat(),))
+        conn.executemany(
+            """INSERT INTO vpn_tunnel_activity(device_id,virtual_ip,last_seen_at) VALUES(?,?,?)
+            ON CONFLICT(device_id,virtual_ip) DO UPDATE SET
+            last_seen_at=MAX(vpn_tunnel_activity.last_seen_at,excluded.last_seen_at)""",
+            [(device_id, ip, seen_at.isoformat()) for ip, seen_at in tunnel_activity.items()],
+        )
     return processed
 
 
-def run(device_id: str):
-    settings, db, _ = build_runtime()
-    stopping = install_shutdown_handlers()
-    device = settings.device(device_id)
+def run(device_id: str, *, runtime=None, stopping=None, managed_device=None):
+    settings, db, _ = runtime or build_runtime()
+    stopping = stopping or install_shutdown_handlers()
+    base_device = managed_device or settings.device(device_id)
+    original_gateway = next((item["id"] for item in getattr(settings, "raw", {}).get("devices", [])
+                             if item.get("id") and is_vpn_device(item)), None)
+    allow_legacy = managed_device is None and original_gateway == device_id
+    inputs = InputSettingsReader(db)
+    overrides = inputs.read()
+    while disabled_log_device(overrides, device_id):
+        if stopping.wait(5):
+            return
+        overrides = inputs.read()
+    device = effective_input(base_device, overrides)
     geo_cfg = settings.section("geolocation")
     geo = create_registry().load("geolocation", str(geo_cfg.get("provider", "ip_api")))(geo_cfg, database=db)
     sources = build_sources(db, device_id, device)
-    activity_timeout = int(device.get("activity_timeout_seconds", 600))
-    audit_pattern = str(device.get("login_audit_glob") or device["log_glob"])
+    activity_timeout = max(vpn_collection_seconds(settings), max(VPN_WINDOW_PRESETS) * 60)
     logger = logging.getLogger(f"vpn.{device_id}")
     heartbeat(db, f"vpn:{device_id}", "running", {"phase": "startup_reconciliation"})
     try:
-        reconcile_recent_audits(
-            db, geo, device_id, audit_pattern,
-            int(device.get("audit_scan_files", 3)),
-            int(device.get("audit_scan_bytes", 64 * 1024 * 1024)),
-        )
+        for source in sources:
+            if source.pattern == device["log_glob"] and device.get("login_audit_glob") not in ("", None, source.pattern):
+                continue
+            reconcile_recent_audits(
+                db, geo, device_id, source.pattern,
+                int(device.get("audit_scan_files", 3)),
+                int(device.get("audit_scan_bytes", 64 * 1024 * 1024)),
+                reject_symlinks=source.reject_symlinks, allow_legacy=allow_legacy,
+            )
     except sqlite3.OperationalError as exc:
         if "locked" not in str(exc).lower():
             raise
@@ -315,6 +404,7 @@ def run(device_id: str):
             db, geo, device_id, str(device["log_glob"]), activity_timeout,
             int(device.get("activity_scan_files", 3)),
             int(device.get("activity_scan_bytes", 64 * 1024 * 1024)),
+            reject_symlinks=bool(device.get("paths_managed")), allow_legacy=allow_legacy,
         )
     except sqlite3.OperationalError as exc:
         if "locked" not in str(exc).lower():
@@ -329,13 +419,32 @@ def run(device_id: str):
         logger.warning("database busy during VPN startup expiry; continuing live tail")
     last_reconcile = time.monotonic()
     while not stopping.is_set():
+        overrides = inputs.read()
+        if disabled_log_device(overrides, device_id):
+            stopping.wait(5)
+            continue
+        updated = effective_input(base_device, overrides)
+        if (updated["log_glob"], updated.get("login_audit_glob"), updated["paths_managed"]) != (
+            device["log_glob"], device.get("login_audit_glob"), device["paths_managed"]
+        ):
+            sources = build_sources(db, device_id, updated)
+            try:
+                for source in sources:
+                    reconcile_recent_audits(db, geo, device_id, source.pattern, max_files=2,
+                                            max_bytes=4*1024*1024, reject_symlinks=source.reject_symlinks,
+                                            allow_legacy=allow_legacy)
+            except (OSError, sqlite3.OperationalError):
+                logger.warning("recent VPN audits could not be reconciled after log configuration update")
+            last_reconcile = float("-inf")
+        device = updated
         if time.monotonic() - last_reconcile >= 60:
             try:
                 # A bounded live-tail pass prevents missed batches/backlog from
                 # hiding an active user. Only the newest activity per user writes.
                 reconcile_recent_activity(db, geo, device_id, str(device['log_glob']),
-                                          activity_timeout, max_files=2, max_bytes=4*1024*1024)
-            except sqlite3.OperationalError:
+                                          activity_timeout, max_files=2, max_bytes=4*1024*1024,
+                                          reject_symlinks=bool(device.get("paths_managed")), allow_legacy=allow_legacy)
+            except (OSError, sqlite3.OperationalError):
                 logger.warning("recent VPN activity reconciliation deferred; retrying next minute")
             last_reconcile = time.monotonic()
         processed = False
@@ -347,7 +456,10 @@ def run(device_id: str):
             last_checkpoint = None
             for record in records:
                 try:
-                    process_line(db, geo, device_id, record.data)
+                    fresh_login = "USERLOGINSUCC" not in record.data.upper() or (
+                        vpn_log_time(record.data) >= utc_now() - timedelta(seconds=activity_timeout)
+                    )
+                    process_line(db, geo, device_id, record.data, notify_duplicates=fresh_login, allow_legacy=allow_legacy)
                 except sqlite3.OperationalError as exc:
                     if "locked" not in str(exc).lower():
                         raise

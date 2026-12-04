@@ -113,5 +113,5 @@ def test_retention_keeps_active_vpn_sessions(context):
     class Geo:
         def lookup(self, ip): return 'test'
     db, _ = context
-    process_line(db, Geo(), 'vpn-test', 'Jan  1 00:00:00 FW USERLOGINSUCC User Name=alice, Virtual IP=172.16.90.8, Client IP=203.0.113.8')
+    process_line(db, Geo(), 'vpn-test', 'Jan  1 00:00:00 FW USERLOGINSUCC User Name=alice, Virtual IP=10.40.90.8, Client IP=203.0.113.8')
     assert _delete_batch(db, 'vpn_sessions', 'login_at', utc_now().isoformat(), 100) == 0

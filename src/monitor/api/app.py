@@ -14,7 +14,13 @@ from flask import Flask, Response, g, jsonify, request, send_file
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from monitor.common.logging import configure_logging
+from monitor.common.errors import ExternalServiceError
 from monitor.common.health import service_max_age
+from monitor.common.log_inputs import disabled_log_device, effective_input, input_settings, registered_log_devices, vpn_window_seconds
+from monitor.common.firewall_sync import (
+    DEFAULT_SYNC_TARGET, ENFORCEMENT_SETTING, PROFILES_SETTING, SYNC_SETTING, enforcement_config, enforcement_targets,
+    public_sync_target, selected_enforcement_target_id, selected_sync_target_id, sync_password, sync_targets, web_firewall_profiles,
+)
 from monitor.domain.models import utc_now
 from monitor.services.event_service import EventService
 from monitor.services.whitelist_service import find_whitelist_match
@@ -23,11 +29,22 @@ from monitor.api.auth import TokenAuthenticator
 from monitor.api.rate_limit import SlidingWindowLimiter
 from monitor.common.rules import RuleLoader
 from monitor.common.playbooks import PlaybookLoader
-from monitor.discovery import PARSER_SOURCES
+from monitor.discovery import CONFIGURED_DISCOVERY, PARSER_SOURCES, VISIBLE_DISCOVERY
 from monitor.domain.playbook_engine import PlaybookContext, PlaybookEngine
+from monitor.domain.playbook_fields import catalog as playbook_field_catalog
+from monitor.services.firewall_profiles import public_firewall_profile, validated_firewall_profile
+from monitor.services.firewall_lists import apply_change, destination, public_item
+from monitor.infrastructure.firewall import HuaweiFirewallClient
 from monitor.domain.models import SecurityEvent
 from monitor.simulation import simulate as simulate_policy
 from monitor.api.soc_features import register_soc_features
+from monitor.plugins.builtins import create_registry
+
+
+MONITORED_HOST = """EXISTS (
+    SELECT 1 FROM soc_assets a WHERE a.ip=hosts.ip AND a.source='host-monitor'
+    AND COALESCE(json_extract(a.attributes_json,'$.monitor_enabled'),1)<>0
+)"""
 
 
 def _is_ip(value: str) -> bool:
@@ -77,9 +94,15 @@ def _source_summaries(conn, settings, cutoff: str) -> list[dict]:
         })
         counts.update({"events": row["events"], "unique_sources": row["unique_sources"]})
 
+    overrides = input_settings(conn)
+    removed = set(overrides.get("disabled_devices", [])) | {
+        "auto-" + ip.replace(".", "-") for ip in overrides.get("ignored_discovery", [])
+    }
+    device_specs = {item.get("id"): item for item in getattr(settings, "raw", {}).get("devices", [])}
+    device_specs.update(registered_log_devices(settings, overrides))
     configured_devices = [
-        item for item in getattr(settings, "raw", {}).get("devices", [])
-        if item.get("enabled", True) and item.get("parser")
+        effective_input(item, overrides) for item in device_specs.values()
+        if item.get("enabled", True) and item.get("parser") and not disabled_log_device(overrides, item.get("id"))
     ]
     sources: list[dict] = []
     for device in configured_devices:
@@ -98,6 +121,8 @@ def _source_summaries(conn, settings, cutoff: str) -> list[dict]:
             "unique_sources": int(counts.get("unique_sources") or 0),
         })
     for device_id, counts in raw_counts.items():
+        if device_id in removed:
+            continue
         source = counts.get("source") or "UNKNOWN"
         sources.append({
             "device_id": device_id, "device_ip": "", "device_name": source,
@@ -111,8 +136,8 @@ def _source_summaries(conn, settings, cutoff: str) -> list[dict]:
     discovered = [dict(row) for row in conn.execute(
         """SELECT source_ip,name,status,parser,source,parsed_count,
         parse_success_rate,field_completeness,last_seen_at
-        FROM discovered_devices WHERE status IN ('observing','active')
-        ORDER BY last_seen_at DESC"""
+        FROM discovered_devices WHERE status IN ('observing','active') AND """ + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY +
+        " ORDER BY last_seen_at DESC"
     )]
     for device in discovered:
         device_id = "auto-" + device["source_ip"].replace(".", "-")
@@ -172,13 +197,36 @@ def _service_max_age(settings, service: str) -> int:
     return service_max_age(settings, service)
 
 
-def _vpn_active_cutoff(settings) -> str:
-    timeouts = [
-        max(60, int(device.get("activity_timeout_seconds", 600)))
-        for device in getattr(settings, "raw", {}).get("devices", [])
-        if str(device.get("source", "")).upper().endswith("VPN")
-    ]
-    return (utc_now() - timedelta(seconds=max(timeouts or [600]))).isoformat()
+def _vpn_active_cutoff(settings, overrides=None) -> str:
+    return (utc_now() - timedelta(seconds=vpn_window_seconds(settings, overrides or {}))).isoformat()
+
+
+ACTIVE_LOG_SERVICE = """NOT EXISTS (
+    SELECT 1 FROM runtime_settings AS ls, json_each(ls.value_json,'$.disabled_devices') AS removed
+    WHERE ls.name='log_inputs' AND service_heartbeats.service IN ('collector:' || removed.value,'vpn:' || removed.value)
+)"""
+ACTIVE_VPN_SOURCE = """NOT EXISTS (
+    SELECT 1 FROM runtime_settings AS ls, json_each(ls.value_json,'$.disabled_devices') AS removed
+    WHERE ls.name='log_inputs' AND vpn_sessions.device_id=removed.value
+)"""
+
+
+def _vpn_traffic_only(conn, cutoff):
+    return [dict(row) for row in conn.execute(
+        """SELECT t.virtual_ip,MAX(t.last_seen_at) AS last_seen_at
+        FROM vpn_tunnel_activity t WHERE t.last_seen_at>=?
+        AND NOT EXISTS (
+            SELECT 1 FROM runtime_settings AS ls, json_each(ls.value_json,'$.disabled_devices') AS removed
+            WHERE ls.name='log_inputs' AND t.device_id=removed.value
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM vpn_sessions s WHERE s.virtual_ip=t.virtual_ip
+            AND (s.device_id=t.device_id OR s.device_id IS NULL)
+            AND ((s.status='active' AND COALESCE(s.last_seen_at,s.login_at)>=?)
+                OR (s.session_origin='logout' AND s.logout_at>=t.last_seen_at))
+        )
+        GROUP BY t.virtual_ip ORDER BY last_seen_at DESC""", (cutoff, cutoff),
+    )]
 
 
 def create_app(settings=None, db=None) -> Flask:
@@ -304,6 +352,15 @@ def create_app(settings=None, db=None) -> Flask:
     def automation_js():
         return send_file(resources.files("monitor.resources").joinpath("automation.js"), mimetype="application/javascript")
 
+    @app.get("/firewall-lists.js")
+    def firewall_lists_js():
+        return send_file(resources.files("monitor.resources").joinpath("firewall-lists.js"), mimetype="application/javascript")
+
+    @app.get("/notification-templates.js")
+    def notification_templates_js():
+        return send_file(resources.files("monitor.resources").joinpath("notification-templates.js"),
+                         mimetype="application/javascript")
+
     @app.get("/soc-features.css")
     def soc_features_css():
         return send_file(resources.files("monitor.resources").joinpath("soc-features.css"), mimetype="text/css")
@@ -339,7 +396,9 @@ def create_app(settings=None, db=None) -> Flask:
             with db.connect() as conn:
                 conn.execute("SELECT 1").fetchone()
                 health = settings.section("health")
-                required = list(health.get("required_services", []))
+                disabled = input_settings(conn).get("disabled_devices", [])
+                excluded = {f"{kind}:{key}" for key in disabled for kind in ("collector", "vpn")}
+                required = [key for key in health.get("required_services", []) if key not in excluded]
                 rows = {row["service"]: row for row in conn.execute(
                     "SELECT service,status,updated_at FROM service_heartbeats WHERE service IN (%s)"  # SQL structure uses fixed internal identifiers/clauses; values are bound separately.  # nosec B608
                     % ",".join("?" for _ in required), required
@@ -375,7 +434,7 @@ def create_app(settings=None, db=None) -> Flask:
             oldest_action = conn.execute(
                 "SELECT MIN(created_at) FROM action_outbox WHERE status IN ('pending','retry','running')"
             ).fetchone()[0]
-            heartbeats = conn.execute("SELECT service,status,updated_at FROM service_heartbeats").fetchall()
+            heartbeats = conn.execute("SELECT service,status,updated_at FROM service_heartbeats WHERE " + ACTIVE_LOG_SERVICE).fetchall()
             values = {
                 "monitor3_events_total": conn.execute("SELECT COUNT(*) FROM security_events").fetchone()[0],
                 "monitor3_blacklist_active": conn.execute("SELECT COUNT(*) FROM blacklist_entries WHERE desired_state IN ('pending_block','blocked')").fetchone()[0],
@@ -383,7 +442,9 @@ def create_app(settings=None, db=None) -> Flask:
                 "monitor3_actions_pending": conn.execute("SELECT COUNT(*) FROM action_outbox WHERE status IN ('pending','retry','running')").fetchone()[0],
                 "monitor3_actions_dead": conn.execute("SELECT COUNT(*) FROM action_outbox WHERE status='dead'").fetchone()[0],
                 "monitor3_parse_failures_total": conn.execute("SELECT COALESCE(SUM(count),0) FROM parse_failures").fetchone()[0],
-                "monitor3_hosts_offline": conn.execute("SELECT COUNT(*) FROM hosts WHERE status='offline'").fetchone()[0],
+                "monitor3_hosts_offline": conn.execute(
+                    "SELECT COUNT(*) FROM hosts WHERE status='offline' AND " + MONITORED_HOST
+                ).fetchone()[0],
                 "monitor3_vpn_active": conn.execute("SELECT COUNT(*) FROM vpn_sessions WHERE status='active'").fetchone()[0],
             }
         heartbeat_ages = []
@@ -426,7 +487,9 @@ def create_app(settings=None, db=None) -> Flask:
                     AND EXISTS (SELECT 1 FROM policy_decisions d
                                 WHERE d.event_id=e.id AND d.decision<>'IGNORE')""", (today,)
                 ).fetchone()[0],
-                "offline_hosts": conn.execute("SELECT COUNT(*) FROM hosts WHERE status='offline'").fetchone()[0],
+                "offline_hosts": conn.execute(
+                    "SELECT COUNT(*) FROM hosts WHERE status='offline' AND " + MONITORED_HOST
+                ).fetchone()[0],
                 "active_vpn": conn.execute("SELECT COUNT(*) FROM vpn_sessions WHERE status='active'").fetchone()[0],
             }
         return ok(data)
@@ -444,9 +507,10 @@ def create_app(settings=None, db=None) -> Flask:
             return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "page is too large"},
                             "meta": {"request_id": g.request_id}}), 400
         with db.connect() as conn:
+            total = conn.execute(f"SELECT COUNT(*) FROM ({sql}) AS count_query", params).fetchone()[0]
             fetched = conn.execute(sql + " LIMIT ? OFFSET ?", (*params, size + 1, offset)).fetchall()
         rows = [dict(row) for row in fetched[:size]]
-        return ok(rows, page=page, page_size=size, has_more=len(fetched) > size)
+        return ok(rows, page=page, page_size=size, total=total, has_more=len(fetched) > size)
 
     def paged_rows(rows: list[dict]):
         try:
@@ -458,7 +522,7 @@ def create_app(settings=None, db=None) -> Flask:
                             "meta": {"request_id": g.request_id}}), 400
         offset = (page - 1) * size
         return ok(rows[offset:offset + size], page=page, page_size=size,
-                  has_more=len(rows) > offset + size)
+                  total=len(rows), has_more=len(rows) > offset + size)
 
     def query_text(name: str) -> str:
         return str(request.args.get(name, "")).strip()
@@ -556,25 +620,52 @@ def create_app(settings=None, db=None) -> Flask:
             decisions = [dict(x) for x in conn.execute("SELECT * FROM policy_decisions WHERE event_id=?", (event_id,))]
         return ok({"event": dict(event), "decisions": decisions})
 
+    def can_delete_local_blacklist(row, mirrored, uncertain):
+        return (row["actual_state"] == "unknown" and not row["actual_firewall_target"]
+                and not row["confirmed_expires_at"] and not mirrored and not uncertain)
+
     @app.get("/api/v1/blacklist")
     @require_role("viewer")
     def blacklist():
         with db.connect() as conn:
+            sync_id = selected_sync_target_id(conn)
+            enforcement_id = selected_enforcement_target_id(conn)
             firewall_rows = [dict(row) for row in conn.execute(
-                """SELECT id,ip,'FIREWALL' AS source,direction AS category,
+                """SELECT f.id,f.ip,'FIREWALL' AS source,direction AS category,
                 'blocked' AS desired_state,'blocked' AS actual_state,
-                expires_at AS desired_expires_at,description,hit_count,inserted_at,
-                age_time,direction,protocol,'firewall' AS origin,synced_at
-                FROM firewall_list_entries WHERE list_type='blacklist'
-                ORDER BY inserted_at DESC,direction,ip"""
+                f.expires_at AS desired_expires_at,description,hit_count,inserted_at,
+                age_time,direction,protocol,'firewall' AS origin,synced_at,
+                g.country AS geo_country,g.region AS geo_region,g.city AS geo_city
+                FROM firewall_list_entries f LEFT JOIN ip_geo_cache g ON g.ip=f.ip
+                WHERE list_type='blacklist' ORDER BY inserted_at DESC,direction,f.ip"""
             )]
             mirrored = {(row["ip"], row["direction"]) for row in firewall_rows}
             local_rows = [dict(row) | {"origin": "local", "direction": "src"}
-                          for row in conn.execute("SELECT * FROM blacklist_entries ORDER BY last_seen_at DESC")
-                          if (row["ip"], "src") not in mirrored]
+                          for row in conn.execute(
+                              """SELECT b.*,g.country AS geo_country,g.region AS geo_region,g.city AS geo_city
+                                 FROM blacklist_entries b LEFT JOIN ip_geo_cache g ON g.ip=b.ip
+                                 ORDER BY b.last_seen_at DESC""")]
+            uncertain = {row[0] for row in conn.execute(
+                """SELECT DISTINCT a.aggregate_id FROM action_outbox a
+                   JOIN blacklist_entries b ON b.id=a.aggregate_id
+                   WHERE a.aggregate_type='blacklist'
+                   AND (a.attempts>0 OR a.status NOT IN ('pending','cancelled'))""")}
+        for row in local_rows:
+            row["can_delete_local"] = can_delete_local_blacklist(
+                row, (row["ip"], "src") in mirrored, row["id"] in uncertain)
+        local_locations = {row["ip"]: row["location"] for row in local_rows}
+        for row in firewall_rows + local_rows:
+            cached = "/".join(value for value in
+                              (row.pop(key) for key in ("geo_country", "geo_region", "geo_city")) if value)
+            location = row.get("location") or local_locations.get(row["ip"])
+            if location in (None, "", "UNKNOWN", "MANUAL"):
+                location = cached or source_scope(row["ip"])
+            row["location"] = location
         rows = filter_memory_rows(
-            firewall_rows + local_rows,
-            text_fields=("ip", "description", "category", "source", "origin", "desired_state", "actual_state"),
+            firewall_rows + [row for row in local_rows
+                             if (row["ip"], "src") not in mirrored
+                             or (row.get("actual_firewall_target") or enforcement_id) != sync_id],
+            text_fields=("ip", "description", "category", "location", "source", "origin", "desired_state", "actual_state"),
             exact_fields={
                 "direction": ("direction",),
                 "status": ("actual_state", "desired_state"),
@@ -586,6 +677,292 @@ def create_app(settings=None, db=None) -> Flask:
         if ip_value:
             rows = [row for row in rows if ip_value in str(row.get("ip", ""))]
         return paged_rows(rows)
+
+    def source_scope(ip):
+        try:
+            address = ipaddress.ip_address(ip)
+        except ValueError:
+            return "UNKNOWN"
+        return "INTERNAL" if not address.is_global or address.is_multicast else "UNKNOWN"
+
+    @app.get("/api/v1/blacklist/sync-target")
+    @require_role("viewer")
+    def blacklist_sync_target():
+        firewall = settings.section("firewall")
+        with db.connect() as conn:
+            targets = sync_targets(settings, conn)
+            approved = enforcement_targets(settings, conn)
+            target_id = selected_sync_target_id(conn)
+            enforcement_id = selected_enforcement_target_id(conn)
+            output = enforcement_config(settings, enforcement_id, conn)
+            beat = conn.execute("""SELECT status,details_json,updated_at FROM service_heartbeats
+                WHERE service='firewall-sync'""").fetchone()
+            action = conn.execute("SELECT details_json FROM service_heartbeats WHERE service='action-worker'").fetchone()
+        details = json.loads(beat["details_json"] or "{}") if beat else {}
+        ready = bool(beat and details.get("target_id") == target_id)
+        action_detail = json.loads(action["details_json"] or "{}") if action else {}
+        action_mode = action_detail.get("firewall_mode")
+        output_choices = [public_sync_target(item) for item in approved.values()]
+        if DEFAULT_SYNC_TARGET not in approved:
+            output_choices.insert(0, {"id": DEFAULT_SYNC_TARGET, "name": "服务器默认配置",
+                                      "host": firewall.get("host"), "port": firewall.get("port", 22),
+                                      "provider": firewall.get("provider", "huawei_ssh")})
+        return ok({
+            "selected_id": target_id, "target": public_sync_target(targets.get(target_id)),
+            "targets": [public_sync_target(item) for item in targets.values()],
+            "synchronization": {"status": beat["status"] if ready else "waiting",
+                                "checked_at": beat["updated_at"] if ready else None},
+            "enforcement": {"id": enforcement_id, "provider": (output or {}).get("provider", "huawei_ssh"),
+                            "host": (output or {}).get("host"), "name": (output or {}).get("name"),
+                            "mode": (action_mode or firewall.get("mode", "disabled")) if output is not None else "disabled"},
+            "enforcement_targets": output_choices,
+            "can_change_enforcement": firewall.get("mode", "disabled") != "live" and action_mode != "live",
+        })
+
+    @app.put("/api/v1/blacklist/sync-target")
+    @require_role("admin")
+    def set_blacklist_sync_target():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not {"target_id", "enforcement_target_id"} & body.keys():
+            return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "请选择同步或下发目标"}}), 400
+        target_id = body.get("target_id")
+        enforcement_id = body.get("enforcement_target_id")
+        with db.transaction(immediate=True) as conn:
+            targets = sync_targets(settings, conn)
+            if "target_id" in body and (not isinstance(target_id, str) or target_id not in targets):
+                return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "请选择已登记的同步设备"}}), 400
+            if "enforcement_target_id" in body and (not isinstance(enforcement_id, str) or (
+                    enforcement_id != DEFAULT_SYNC_TARGET and enforcement_id not in enforcement_targets(settings, conn))):
+                return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "请选择已授权下发的设备"}}), 400
+            before = selected_sync_target_id(conn)
+            previous_output = selected_enforcement_target_id(conn)
+            changed_sync = target_id is not None and target_id != before
+            changed_output = enforcement_id is not None and enforcement_id != previous_output
+            if changed_output:
+                heartbeat = conn.execute("SELECT details_json FROM service_heartbeats WHERE service='action-worker'").fetchone()
+                running_mode = json.loads(heartbeat[0] or "{}").get("firewall_mode") if heartbeat else None
+                if settings.section("firewall").get("mode", "disabled") == "live" or running_mode == "live":
+                    return jsonify({"error": {"code": "CONFLICT", "message": "真实下发开启期间不能切换下发设备"}}), 409
+            for setting_name, target_key, changed in (
+                (SYNC_SETTING, target_id, changed_sync), (ENFORCEMENT_SETTING, enforcement_id, changed_output),
+            ):
+                if not changed:
+                    continue
+                conn.execute("""INSERT INTO runtime_settings(name,value_json,updated_at) VALUES(?,?,?)
+                    ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                    (setting_name, json.dumps(target_key), utc_now().isoformat()))
+            if changed_sync:
+                conn.execute("DELETE FROM firewall_list_entries")
+                audit(conn, g.identity.name, "configure", "firewall_sync", target_id, "切换名单读取同步设备",
+                      {"target_id": before}, {"target_id": target_id})
+            if changed_output:
+                audit(conn, g.identity.name, "configure", "firewall_enforcement", enforcement_id, "切换封禁下发设备",
+                      {"target_id": previous_output}, {"target_id": enforcement_id})
+        return ok({"changed": changed_sync or changed_output, "sync_changed": changed_sync,
+                   "enforcement_changed": changed_output})
+
+    def editable_firewall(conn):
+        target_id = selected_sync_target_id(conn)
+        target = sync_targets(settings, conn).get(target_id)
+        if not target:
+            return None, None, False
+        binding = [target_id, target["host"], int(target.get("port", 22))]
+        row = conn.execute("SELECT value_json FROM runtime_settings WHERE name='firewall_manual_list_writes'").fetchone()
+        return target, binding, bool(row and json.loads(row[0]) == binding)
+
+    def secure_firewall_web():
+        return request.is_secure or (
+            request.remote_addr in {"127.0.0.1", "::1"} and request.host.split(":", 1)[0] in {"localhost", "127.0.0.1"}
+        )
+
+    def firewall_list_error(code, message, status):
+        return jsonify({"error": {"code": code, "message": message}}), status
+
+    @app.get("/api/v1/firewall-lists/settings")
+    @app.put("/api/v1/firewall-lists/settings")
+    @require_role("admin")
+    def firewall_list_settings():
+        if request.method == "GET":
+            with db.connect() as conn:
+                target, _, enabled = editable_firewall(conn)
+            return ok({"target": public_sync_target(target), "write_enabled": enabled})
+        if not secure_firewall_web():
+            return firewall_list_error("HTTPS_REQUIRED", "请通过 HTTPS 配置设备名单写入", 403)
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
+            return firewall_list_error("VALIDATION_ERROR", "请选择是否开启手工写入", 400)
+        with db.transaction(immediate=True) as conn:
+            target, binding, before = editable_firewall(conn)
+            if target is None or body.get("target_id") != target["id"]:
+                return firewall_list_error("CONFLICT", "名单读取设备已变化，请刷新后核对", 409)
+            conn.execute("""INSERT INTO runtime_settings(name,value_json,updated_at)
+                            VALUES('firewall_manual_list_writes',?,?) ON CONFLICT(name)
+                            DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
+                         (json.dumps(binding if body["enabled"] else None), utc_now().isoformat()))
+            audit(conn, g.identity.name, "configure", "firewall_manual_lists", target["id"],
+                  "Web 手工名单写入设置", {"enabled": before}, {"enabled": body["enabled"]})
+        return ok({"target": public_sync_target(target), "write_enabled": body["enabled"]})
+
+    @app.get("/api/v1/firewall-lists/<list_type>")
+    @app.post("/api/v1/firewall-lists/<list_type>")
+    @app.put("/api/v1/firewall-lists/<list_type>")
+    @app.delete("/api/v1/firewall-lists/<list_type>")
+    @require_role("admin")
+    def firewall_device_list(list_type):
+        if list_type not in {"blacklist", "whitelist"}:
+            return firewall_list_error("NOT_FOUND", "设备名单类型不存在", 404)
+        if not secure_firewall_web():
+            return firewall_list_error("HTTPS_REQUIRED", "请通过 HTTPS 操作防火墙名单", 403)
+        method = request.method
+        body = request.args if method == "GET" else request.get_json(silent=True)
+        if body is None or method != "GET" and not isinstance(body, dict):
+            return firewall_list_error("VALIDATION_ERROR", "名单参数格式无效", 400)
+        if method == "GET":
+            with db.connect() as conn:
+                target, _, enabled = editable_firewall(conn)
+                if not target or body.get("target_id") != target["id"]:
+                    return firewall_list_error("CONFLICT", "名单读取设备已变化，请刷新后核对", 409)
+                if body.get("refresh") != "1":
+                    rows = [dict(row) for row in conn.execute(
+                        "SELECT * FROM firewall_list_entries WHERE list_type=? ORDER BY direction,ip",
+                        (list_type,),
+                    )]
+                    return ok({"rows": [public_item(row) for row in rows], "write_enabled": enabled,
+                               "target": public_sync_target(target)})
+            try:
+                rows = HuaweiFirewallClient(target, sync_password(settings, target)).verified_items(list_type)
+            except Exception:
+                return firewall_list_error("DEVICE_READ_FAILED", "设备名单读取或校验失败", 502)
+            return ok({"rows": [public_item(row) for row in rows], "write_enabled": enabled,
+                       "target": public_sync_target(target)})
+
+        reason = body.get("reason", "")
+        if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 300:
+            return firewall_list_error("VALIDATION_ERROR", "请填写 1 至 300 字的操作原因", 400)
+        try:
+            if method != "DELETE":
+                destination(body, list_type)
+            if method != "POST":
+                ipaddress.IPv4Address(body.get("original_ip"))
+        except ValueError as exc:
+            return firewall_list_error("VALIDATION_ERROR", str(exc), 400)
+        operation_id = str(uuid.uuid4())
+        now = utc_now()
+        with db.transaction(immediate=True) as conn:
+            target, _, enabled = editable_firewall(conn)
+            if not target or body.get("target_id") != target["id"]:
+                return firewall_list_error("CONFLICT", "名单读取设备已变化，请刷新后核对", 409)
+            if not enabled:
+                return firewall_list_error("DEVICE_WRITE_DISABLED", "请先在 Web 启用该设备的手工名单写入", 409)
+            lease_key = "firewall_manual_operation:" + target["id"]
+            lease = conn.execute("SELECT value_json FROM runtime_settings WHERE name=?", (lease_key,)).fetchone()
+            if lease and json.loads(lease[0])["until"] > now.isoformat():
+                return firewall_list_error("CONFLICT", "该设备正在处理另一项名单操作", 409)
+            conn.execute("""INSERT INTO runtime_settings(name,value_json,updated_at) VALUES(?,?,?)
+                ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                         (lease_key, json.dumps({"id": operation_id, "until": (now + timedelta(minutes=15)).isoformat()}),
+                          now.isoformat()))
+            audit(conn, g.identity.name, "device_list_requested", list_type, operation_id, reason,
+                  {"target_id": target["id"], "method": method, "original_ip": body.get("original_ip")},
+                  {key: body[key] for key in ("ip", "minutes", "description") if key in body})
+        outcome = "unverified"
+        try:
+            client = HuaweiFirewallClient(target, sync_password(settings, target))
+            rows = client.verified_items(list_type)
+            rows = apply_change(client, list_type, rows, method, body)
+            outcome = "verified"
+            return ok({"rows": [public_item(row) for row in rows], "outcome": outcome,
+                       "target": public_sync_target(target), "write_enabled": True})
+        except ValueError as exc:
+            outcome = "conflict"
+            return firewall_list_error("CONFLICT", str(exc), 409)
+        except ExternalServiceError as exc:
+            return firewall_list_error("DEVICE_RESULT_UNKNOWN", str(exc) + "。请从设备刷新后核对。", 502)
+        except Exception:
+            return firewall_list_error("DEVICE_RESULT_UNKNOWN", "设备未确认操作结果，请从设备刷新后核对", 502)
+        finally:
+            with db.transaction(immediate=True) as conn:
+                conn.execute("""DELETE FROM runtime_settings WHERE name=?
+                    AND json_extract(value_json,'$.id')=?""", (lease_key, operation_id))
+                audit(conn, g.identity.name, "device_list_" + outcome, list_type, operation_id, reason,
+                      None, {"target_id": target["id"], "method": method})
+
+    @app.get("/api/v1/blacklist/firewall-devices")
+    @require_role("admin")
+    def list_web_firewalls():
+        with db.connect() as conn:
+            profiles = web_firewall_profiles(conn)
+            return ok([{"id": key, **public_firewall_profile(profile)} for key, profile in profiles.items()])
+
+    @app.post("/api/v1/blacklist/firewall-devices")
+    @app.put("/api/v1/blacklist/firewall-devices/<device_id>")
+    @app.delete("/api/v1/blacklist/firewall-devices/<device_id>")
+    @require_role("admin")
+    def manage_web_firewall(device_id=None):
+        secure = request.is_secure or (request.remote_addr in {"127.0.0.1", "::1"} and
+                  request.host.split(":", 1)[0] in {"localhost", "127.0.0.1"})
+        if not secure:
+            return jsonify({"error": {"code": "HTTPS_REQUIRED", "message": "请通过 HTTPS 管理防火墙凭据"}}), 403
+        with db.transaction(immediate=True) as conn:
+            profiles = web_firewall_profiles(conn)
+            before = profiles.get(device_id)
+            if device_id and not before:
+                return jsonify({"error": {"code": "NOT_FOUND", "message": "Web 候选设备不存在"}}), 404
+            if request.method == "DELETE":
+                if device_id in {selected_sync_target_id(conn), selected_enforcement_target_id(conn)}:
+                    return jsonify({"error": {"code": "CONFLICT", "message": "请先切换正在使用的同步或下发目标"}}), 409
+                after = None
+                profiles.pop(device_id)
+            else:
+                if before and device_id == selected_enforcement_target_id(conn):
+                    beat = conn.execute("SELECT details_json FROM service_heartbeats WHERE service='action-worker'").fetchone()
+                    active_mode = json.loads(beat[0] or "{}").get("firewall_mode") if beat else None
+                    if active_mode == "live" or str(settings.section("firewall").get("mode")).lower() == "live":
+                        return jsonify({"error": {"code": "CONFLICT", "message": "请先关闭真实下发再修改当前下发设备"}}), 409
+                try:
+                    after = validated_firewall_profile(settings, request.get_json(silent=True), before)
+                except ValueError as error:
+                    return jsonify({"error": {"code": "VALIDATION_ERROR", "message": str(error)}}), 400
+                device_id = device_id or "web-" + uuid.uuid4().hex
+                profiles[device_id] = after
+            conn.execute("""INSERT INTO runtime_settings(name,value_json,updated_at) VALUES(?,?,?)
+                ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                (PROFILES_SETTING, json.dumps(profiles, ensure_ascii=False), utc_now().isoformat()))
+            audit(conn, g.identity.name, request.method.lower(), "firewall_profile", device_id, "管理 Web 防火墙设备",
+                  public_firewall_profile(before) if before else None, public_firewall_profile(after) if after else None)
+        return ok({"id": device_id})
+
+    @app.get("/api/v1/blacklist/sync-config")
+    @require_role("admin")
+    def blacklist_sync_config():
+        import yaml
+        with db.connect() as conn:
+            target_id = selected_sync_target_id(conn)
+            firewall = sync_targets(settings, conn).get(target_id, settings.section("firewall"))
+        portable = {
+            "firewall": {
+                "provider": "huawei_ssh", "mode": "disabled",
+                "host": str(firewall.get("host", "")), "port": int(firewall.get("port", 22)),
+                "username": str(firewall.get("username", "")), "known_hosts": "./config/known_hosts",
+                "sync_interval_seconds": int(firewall.get("sync_interval_seconds", 15)),
+            },
+        }
+        return ok({"configuration": yaml.safe_dump(portable, sort_keys=False, allow_unicode=True)})
+
+    geo_cfg = settings.section("geolocation")
+    geo_service = None
+
+    def lookup_blacklist_location(ip):
+        nonlocal geo_service
+        if source_scope(ip) == "INTERNAL":
+            return "INTERNAL"
+        try:
+            if geo_service is None:
+                provider = create_registry().load("geolocation", str(geo_cfg.get("provider", "ip_api")))
+                geo_service = provider(geo_cfg, database=db)
+            return str(geo_service.lookup(ip) or "UNKNOWN")[:200]
+        except Exception:
+            return "UNKNOWN"
 
     @app.post("/api/v1/blacklist")
     @require_role("operator")
@@ -600,6 +977,12 @@ def create_app(settings=None, db=None) -> Flask:
         reason = str(body.get("reason", "")).strip()
         if not reason:
             return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "必须填写 reason"}}), 400
+        with db.connect() as conn:
+            allowed = find_whitelist_match(conn, ip, utc_now().isoformat())
+        if allowed:
+            return jsonify({"error": {"code": "WHITELIST_CONFLICT",
+                                      "message": f"该 IP 命中白名单 {allowed['network']}"}}), 409
+        location = lookup_blacklist_location(ip)
         now = utc_now(); expires = now + timedelta(minutes=minutes)
         with db.transaction(immediate=True) as conn:
             allowed = find_whitelist_match(conn, ip, now.isoformat())
@@ -611,11 +994,13 @@ def create_app(settings=None, db=None) -> Flask:
             conn.execute(
                 """INSERT INTO blacklist_entries(id,ip,desired_state,actual_state,first_seen_at,last_seen_at,
                 desired_expires_at,hit_count,category,source,location)
-                VALUES(?,?,'pending_block','unknown',?,?,?,1,'MANUAL','MANUAL','MANUAL')
+                VALUES(?,?,'pending_block','unknown',?,?,?,1,'MANUAL','MANUAL',?)
                 ON CONFLICT(ip) DO UPDATE SET desired_state='pending_block',version=version+1,
                 last_seen_at=excluded.last_seen_at,desired_expires_at=excluded.desired_expires_at,
-                category='MANUAL',source='MANUAL',last_error=NULL""",
-                (entry_id, ip, now.isoformat(), now.isoformat(), expires.isoformat()),
+                category='MANUAL',source='MANUAL',last_error=NULL,
+                location=CASE WHEN excluded.location='UNKNOWN' AND blacklist_entries.location NOT IN ('','MANUAL','UNKNOWN')
+                  THEN blacklist_entries.location ELSE excluded.location END""",
+                (entry_id, ip, now.isoformat(), now.isoformat(), expires.isoformat(), location),
             )
             target = conn.execute("SELECT id,version FROM blacklist_entries WHERE ip=?", (ip,)).fetchone()
             EventService._enqueue(conn, "BLOCK", "blacklist", target["id"],
@@ -649,7 +1034,7 @@ def create_app(settings=None, db=None) -> Flask:
     @app.get("/api/v1/services")
     @require_role("viewer")
     def services():
-        clauses, params = [], []
+        clauses, params = [ACTIVE_LOG_SERVICE], []
         add_like_filter(clauses, params, "service", "q")
         add_exact_filter(clauses, params, "status", "status")
         return paged_query("SELECT * FROM service_heartbeats" + where_clause(clauses) + " ORDER BY service",  # SQL structure uses fixed internal identifiers/clauses; values are bound separately.  # nosec B608
@@ -690,6 +1075,7 @@ def create_app(settings=None, db=None) -> Flask:
         add_exact_filter(clauses, params, "status", "status")
         add_exact_filter(clauses, params, "kind", "kind")
         add_text_search(clauses, params, ("ip", "name", "site", "kind"))
+        clauses.append(MONITORED_HOST)
         return paged_query("SELECT * FROM hosts" + where_clause(clauses) + " ORDER BY ip", tuple(params))  # SQL structure uses fixed internal identifiers/clauses; values are bound separately.  # nosec B608
 
     @app.get("/api/v1/alerts/recent")
@@ -715,29 +1101,38 @@ def create_app(settings=None, db=None) -> Flask:
             )]
         return ok(rows)
 
+    def brain_charts(conn, cutoff):
+        window_totals, hourly = _alert_window_stats(conn, cutoff)
+        sources = _limit_source_summaries(_source_summaries(conn, settings, cutoff), 20)
+        categories = [dict(row) for row in conn.execute(
+            """SELECT title AS category,COUNT(*) AS events
+            FROM soc_alerts WHERE occurred_at>=?
+            GROUP BY title ORDER BY events DESC LIMIT 10""", (cutoff,)
+        )]
+        geography = [dict(row) for row in conn.execute(
+            """SELECT COALESCE(NULLIF((SELECT d.location FROM policy_decisions d
+                WHERE d.event_id=a.event_id AND d.decision<>'IGNORE'
+                ORDER BY d.created_at DESC LIMIT 1),''),'UNKNOWN') AS location,
+            COUNT(*) AS events,COUNT(DISTINCT a.src_ip) AS unique_sources
+            FROM soc_alerts a WHERE a.occurred_at>=?
+            GROUP BY location
+            ORDER BY events DESC LIMIT 12""", (cutoff,)
+        )]
+        return {"totals": {"events_24h": window_totals["events"],
+                           "unique_sources_24h": window_totals["sources"]},
+                "sources": sources, "categories": categories, "hourly": hourly, "geography": geography}
+
     @app.get("/api/v1/soc/brain")
     @require_role("viewer")
     def soc_brain():
         """A single read model for the SOC command-center overview."""
+        part = request.args.get("part")
         cutoff = (utc_now() - timedelta(hours=24)).isoformat()
         with db.connect() as conn:
             conn.execute('BEGIN')
-            window_totals,hourly=_alert_window_stats(conn,cutoff)
-            sources = _limit_source_summaries(_source_summaries(conn, settings, cutoff), 20)
-            categories = [dict(row) for row in conn.execute(
-                """SELECT title AS category,COUNT(*) AS events
-                FROM soc_alerts WHERE occurred_at>=?
-                GROUP BY title ORDER BY events DESC LIMIT 10""", (cutoff,)
-            )]
-            geography = [dict(row) for row in conn.execute(
-                """SELECT COALESCE(NULLIF((SELECT d.location FROM policy_decisions d
-                    WHERE d.event_id=a.event_id AND d.decision<>'IGNORE'
-                    ORDER BY d.created_at DESC LIMIT 1),''),'UNKNOWN') AS location,
-                COUNT(*) AS events,COUNT(DISTINCT a.src_ip) AS unique_sources
-                FROM soc_alerts a WHERE a.occurred_at>=?
-                GROUP BY location
-                ORDER BY events DESC LIMIT 12""", (cutoff,)
-            )]
+            if part == "charts":
+                return ok(brain_charts(conn, cutoff))
+            charts = brain_charts(conn, cutoff) if part != "summary" else {"totals": {}}
             risks = [dict(row) for row in conn.execute(
                 """SELECT a.src_ip,a.source,a.title AS category,a.severity,a.occurred_at,
                 COALESCE((SELECT d.decision FROM policy_decisions d
@@ -747,21 +1142,24 @@ def create_app(settings=None, db=None) -> Flask:
             )]
             services = [dict(row) for row in conn.execute(
                 """SELECT service,status,updated_at,details_json
-                FROM service_heartbeats ORDER BY service"""
+                FROM service_heartbeats WHERE """ + ACTIVE_LOG_SERVICE + " ORDER BY service"
             )]
             hosts = [dict(row) for row in conn.execute(
                 """SELECT ip,name,kind,site,status,consecutive_failures,last_checked_at,last_changed_at
-                FROM hosts ORDER BY CASE status WHEN 'offline' THEN 0 WHEN 'degraded' THEN 1
+                FROM hosts WHERE """ + MONITORED_HOST + """
+                ORDER BY CASE status WHEN 'offline' THEN 0 WHEN 'degraded' THEN 1
                 WHEN 'online' THEN 2 ELSE 3 END,CASE kind WHEN 'site' THEN 0 ELSE 1 END,name,ip LIMIT 300"""
             )]
+            vpn_cutoff = _vpn_active_cutoff(settings, input_settings(conn))
             vpn_sessions = [dict(row) for row in conn.execute(
                 """SELECT username,client_ip,virtual_ip,login_at,last_seen_at,status,location,session_origin
-                FROM vpn_sessions WHERE status='active' AND COALESCE(last_seen_at,login_at)>=?
-                ORDER BY COALESCE(last_seen_at,login_at) DESC LIMIT 100""", (_vpn_active_cutoff(settings),)
+                FROM vpn_sessions WHERE status='active' AND COALESCE(last_seen_at,login_at)>=? AND """
+                + ACTIVE_VPN_SOURCE + " ORDER BY COALESCE(last_seen_at,login_at) DESC LIMIT 100",
+                (vpn_cutoff,)
             )]
+            vpn_traffic = _vpn_traffic_only(conn, vpn_cutoff)
             totals = {
-                "events_24h": window_totals['events'],
-                "unique_sources_24h": window_totals['sources'],
+                **charts["totals"],
                 "open_reviews": conn.execute(
                     "SELECT COUNT(*) FROM review_cases WHERE status IN ('open','claimed')"
                 ).fetchone()[0],
@@ -794,16 +1192,22 @@ def create_app(settings=None, db=None) -> Flask:
         totals["services_healthy"] = healthy
         totals["services_total"] = len(services)
         vpn_workers = [s for s in normalized_services if s['service'].startswith('vpn:')]
+        audit_sources = [
+            stream for row in services if row["service"].startswith("vpn:")
+            for stream in json.loads(row["details_json"] or "{}").get("sources", [])
+            if ":login-audit" in str(stream.get("source", ""))
+        ]
         vpn_status = {"collector_healthy": bool(vpn_workers) and all(s['healthy'] for s in vpn_workers),
                       "collector_age_seconds": max((s['age_seconds'] for s in vpn_workers), default=None),
                       "basis": "recent_activity",
                       "public_ip_known": sum(bool(s['client_ip']) for s in vpn_sessions),
                       "public_ip_missing": sum(not s['client_ip'] for s in vpn_sessions),
+                      "audit_files_found": any(source.get("status") == "ready" for source in audit_sources),
+                      "audit_files_monitored": len(audit_sources),
                       "public_ip_source": "USERLOGINSUCC.Client IP"}
         return ok({
-            "totals": totals, "sources": sources, "categories": categories,
-            "risks": risks, "services": normalized_services, "hourly": hourly,
-            "geography": geography, "hosts": hosts, "vpn_sessions": vpn_sessions, "vpn_status": vpn_status,
+            **charts, "totals": totals, "risks": risks, "services": normalized_services,
+            "hosts": hosts, "vpn_sessions": vpn_sessions, "vpn_status": vpn_status, "vpn_traffic": vpn_traffic,
             "generated_at": now.isoformat(),
         })
 
@@ -816,22 +1220,29 @@ def create_app(settings=None, db=None) -> Flask:
         with db.connect() as conn:
             conn.execute('BEGIN')
             window_totals,hourly=_alert_window_stats(conn,cutoff)
+            vpn_cutoff = _vpn_active_cutoff(settings, input_settings(conn))
             totals = {
                 "events": window_totals['events'],
                 "sources": window_totals['sources'],
                 "blocked": conn.execute("SELECT COUNT(*) FROM blacklist_entries WHERE desired_state IN ('pending_block','blocked')").fetchone()[0],
                 "reviews": conn.execute("SELECT COUNT(*) FROM review_cases WHERE status IN ('open','claimed')").fetchone()[0],
-                "assets_online": conn.execute("SELECT COUNT(*) FROM hosts WHERE status='online' AND kind<>'site'").fetchone()[0],
-                "assets_total": conn.execute("SELECT COUNT(*) FROM hosts WHERE kind<>'site'").fetchone()[0],
+                "assets_online": conn.execute(
+                    "SELECT COUNT(*) FROM hosts WHERE status='online' AND kind<>'site' AND " + MONITORED_HOST
+                ).fetchone()[0],
+                "assets_total": conn.execute(
+                    "SELECT COUNT(*) FROM hosts WHERE kind<>'site' AND " + MONITORED_HOST
+                ).fetchone()[0],
                 "vpn_online": conn.execute(
-                    "SELECT COUNT(*) FROM vpn_sessions WHERE status='active' AND COALESCE(last_seen_at,login_at)>=?",
-                    (_vpn_active_cutoff(settings),),
+                    "SELECT COUNT(*) FROM vpn_sessions WHERE status='active' AND COALESCE(last_seen_at,login_at)>=? AND "
+                    + ACTIVE_VPN_SOURCE,
+                    (vpn_cutoff,),
                 ).fetchone()[0],
                 "vpn_audited": conn.execute(
                     """SELECT COUNT(*) FROM vpn_sessions WHERE status='active'
-                    AND COALESCE(last_seen_at,login_at)>=? AND client_ip<>''""",
-                    (_vpn_active_cutoff(settings),),
+                    AND COALESCE(last_seen_at,login_at)>=? AND client_ip<>'' AND """ + ACTIVE_VPN_SOURCE,
+                    (vpn_cutoff,),
                 ).fetchone()[0],
+                "vpn_traffic_only": len(_vpn_traffic_only(conn, vpn_cutoff)),
             }
             sources = _limit_source_summaries(_source_summaries(conn, settings, cutoff), 8)
             categories = [dict(x) for x in conn.execute(
@@ -854,9 +1265,13 @@ def create_app(settings=None, db=None) -> Flask:
                     ORDER BY d.created_at DESC LIMIT 1),'OBSERVE') AS decision
                 FROM soc_alerts a ORDER BY a.occurred_at DESC LIMIT 12""")]
             sites = [dict(x) for x in conn.execute(
-                "SELECT name,status,last_checked_at FROM hosts WHERE kind='site' ORDER BY name")]
+                """SELECT name,status,last_checked_at FROM hosts WHERE kind='site' AND EXISTS (
+                    SELECT 1 FROM soc_assets a WHERE a.ip=hosts.ip AND a.asset_type='site'
+                    AND a.source='host-monitor'
+                    AND COALESCE(json_extract(a.attributes_json,'$.monitor_enabled'),1)<>0
+                ) ORDER BY name""")]
             service_rows = [dict(x) for x in conn.execute(
-                "SELECT service,status,updated_at FROM service_heartbeats ORDER BY service")]
+                "SELECT service,status,updated_at FROM service_heartbeats WHERE " + ACTIVE_LOG_SERVICE + " ORDER BY service")]
         now = utc_now()
         healthy_services = 0
         for row in service_rows:
@@ -926,6 +1341,38 @@ def create_app(settings=None, db=None) -> Flask:
             audit(conn, actor, operation, "review", review_id, reason, before, {"status": status})
         return ok({"id": review_id, "status": status})
 
+    @app.delete("/api/v1/blacklist/<entry_id>/local")
+    @require_role("operator")
+    def delete_local_blacklist(entry_id):
+        body = request.get_json(silent=True) or {}
+        reason = str(body.get("reason", "")).strip()
+        if not 1 <= len(reason) <= 300:
+            return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "请填写 1 至 300 字的删除原因"}}), 400
+        with db.transaction(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM blacklist_entries WHERE id=?", (entry_id,)).fetchone()
+            if not row:
+                return jsonify({"error": {"code": "NOT_FOUND", "message": "本地黑名单不存在"}}), 404
+            mirrored = conn.execute(
+                "SELECT 1 FROM firewall_list_entries WHERE list_type='blacklist' AND direction='src' AND ip=? LIMIT 1",
+                (row["ip"],),
+            ).fetchone()
+            uncertain = conn.execute(
+                """SELECT 1 FROM action_outbox WHERE aggregate_type='blacklist' AND aggregate_id=?
+                   AND (attempts>0 OR status NOT IN ('pending','cancelled')) LIMIT 1""", (entry_id,),
+            ).fetchone()
+            if not can_delete_local_blacklist(row, mirrored, uncertain):
+                return jsonify({"error": {"code": "CONFLICT",
+                                          "message": "此记录已出现在设备名单或有下发记录，请先核对设备侧状态"}}), 409
+            cancelled = conn.execute(
+                """UPDATE action_outbox SET status='cancelled', locked_by=NULL, locked_until=NULL,
+                   last_error=?, updated_at=? WHERE aggregate_type='blacklist' AND aggregate_id=? AND status='pending'""",
+                (reason, utc_now().isoformat(), entry_id),
+            ).rowcount
+            conn.execute("DELETE FROM blacklist_entries WHERE id=?", (entry_id,))
+            audit(conn, g.identity.name, "delete_local", "blacklist", entry_id, reason, dict(row),
+                  {"cancelled_actions": cancelled})
+        return ok({"id": entry_id, "status": "deleted", "cancelled_actions": cancelled})
+
     @app.delete("/api/v1/blacklist/<entry_id>")
     @require_role("operator")
     def unblock(entry_id):
@@ -956,6 +1403,8 @@ def create_app(settings=None, db=None) -> Flask:
                 return jsonify({"error": {"code": "NOT_FOUND", "message": "action not found"}}), 404
             if row["status"] != "dead":
                 return jsonify({"error": {"code": "CONFLICT", "message": "only dead actions can be retried"}}), 409
+            if row["action_type"] == "VMWARE_RESTART":
+                return jsonify({"error": {"code": "CONFLICT", "message": "VMware 重启结果须核对，不能从异常任务重试"}}), 409
             now = utc_now().isoformat()
             conn.execute(
                 """UPDATE action_outbox SET status='pending',attempts=0,available_at=?,locked_by=NULL,
@@ -1007,14 +1456,22 @@ def create_app(settings=None, db=None) -> Flask:
         add_time_filters(clauses, params, "created_at")
         add_like_filter(clauses, params, "playbook_id", "playbook_id")
         add_exact_filter(clauses, params, "status", "status")
-        add_text_search(clauses, params, ("playbook_id", "trigger_type", "status", "error"))
+        add_text_search(clauses, params, ("playbook_id", "action_type", "status", "reason"))
         return paged_query("SELECT * FROM playbook_executions" + where_clause(clauses) +  # SQL structure uses fixed internal identifiers/clauses; values are bound separately.  # nosec B608
                            " ORDER BY created_at DESC", tuple(params))
 
     @app.get("/api/v1/discovered-devices")
     @require_role("viewer")
     def discovered_devices():
-        clauses, params = [], []
+        return discovery_list([CONFIGURED_DISCOVERY, VISIBLE_DISCOVERY])
+
+    @app.get("/api/v1/discovered-devices/candidates")
+    @require_role("operator")
+    def discovered_device_candidates():
+        return discovery_list(["NOT " + CONFIGURED_DISCOVERY, VISIBLE_DISCOVERY, "status IN ('pending','observing','error')"])
+
+    def discovery_list(clauses):
+        params = []
         add_exact_filter(clauses, params, "status", "status")
         add_like_filter(clauses, params, "source_ip", "source_ip")
         add_like_filter(clauses, params, "parser", "parser")
@@ -1048,9 +1505,11 @@ def create_app(settings=None, db=None) -> Flask:
             return jsonify({"error": {"code": "VALIDATION_ERROR",
                                       "message": "valid parser, reason and device name are required"}}), 400
         with db.transaction(immediate=True) as conn:
-            row = conn.execute("SELECT * FROM discovered_devices WHERE id=?", (device_id,)).fetchone()
+            row = conn.execute("SELECT * FROM discovered_devices WHERE id=? AND " + VISIBLE_DISCOVERY, (device_id,)).fetchone()
             if not row:
                 return jsonify({"error": {"code": "NOT_FOUND", "message": "device not found"}}), 404
+            if row["status"] in {"active", "ignored"}:
+                return jsonify({"error": {"code": "CONFLICT", "message": "设备已启用或已忽略"}}), 409
             now = utc_now().isoformat()
             generated = json.loads(row["config_json"] or "{}")
             generated.update({"parser": parser, "source": PARSER_SOURCES[parser]})
@@ -1078,11 +1537,13 @@ def create_app(settings=None, db=None) -> Flask:
             return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "reason is required"}}), 400
         cfg = settings.section("discovery")
         with db.transaction(immediate=True) as conn:
-            row = conn.execute("SELECT * FROM discovered_devices WHERE id=?", (device_id,)).fetchone()
+            row = conn.execute("SELECT * FROM discovered_devices WHERE id=? AND " + VISIBLE_DISCOVERY, (device_id,)).fetchone()
             if not row:
                 return jsonify({"error": {"code": "NOT_FOUND", "message": "device not found"}}), 404
             if row["status"] != "observing":
                 return jsonify({"error": {"code": "CONFLICT", "message": "device is not observing"}}), 409
+            if not (row["confirmed_at"] or row["promoted_at"]):
+                return jsonify({"error": {"code": "CONFLICT", "message": "请先在采集设置确认设备"}}), 409
             checks = {
                 "parsed_count": (row["parsed_count"], int(cfg.get("promote_min_parsed", 20))),
                 "parse_success_rate": (row["parse_success_rate"], float(cfg.get("promote_min_success_rate", .9))),
@@ -1107,9 +1568,11 @@ def create_app(settings=None, db=None) -> Flask:
         if not reason:
             return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "reason is required"}}), 400
         with db.transaction(immediate=True) as conn:
-            row = conn.execute("SELECT * FROM discovered_devices WHERE id=?", (device_id,)).fetchone()
+            row = conn.execute("SELECT * FROM discovered_devices WHERE id=? AND " + VISIBLE_DISCOVERY, (device_id,)).fetchone()
             if not row:
                 return jsonify({"error": {"code": "NOT_FOUND", "message": "device not found"}}), 404
+            if not (row["confirmed_at"] or row["promoted_at"]):
+                return jsonify({"error": {"code": "CONFLICT", "message": "请先在采集设置确认设备"}}), 409
             conn.execute("UPDATE discovered_devices SET status='observing' WHERE id=?", (device_id,))
             audit(conn, g.identity.name, "observe", "discovered_device", device_id, reason,
                   dict(row), {"status": "observing"})
@@ -1118,6 +1581,11 @@ def create_app(settings=None, db=None) -> Flask:
     def validate_playbook_definition(definition):
         PlaybookLoader._validate([definition])
         return definition
+
+    @app.get("/api/v1/playbooks/fields")
+    @require_role("viewer")
+    def playbook_fields():
+        return ok(playbook_field_catalog())
 
     @app.get("/api/v1/playbooks")
     @require_role("viewer")
@@ -1185,36 +1653,71 @@ def create_app(settings=None, db=None) -> Flask:
             validate_playbook_definition(definition)
         except Exception as exc:
             return jsonify({"error": {"code": "VALIDATION_ERROR", "message": str(exc)}}), 400
-        limit = min(max(int(body.get("limit", 1000)), 1), 10000)
+        try:
+            limit = min(max(int(body.get("limit", 1000)), 1), 10000)
+        except (ValueError, TypeError):
+            return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "limit 必须为整数"}}), 400
+        trigger = definition.get("trigger", "review_created")
+        engine = PlaybookEngine([definition])
+        if trigger == "vmware_recovery_finished":
+            with db.connect() as conn:
+                rows = [dict(row) for row in conn.execute(
+                    """SELECT updated_at, json_extract(payload_json,'$.ip') AS ip,
+                       CASE WHEN status='dead' THEN 'FAILED' ELSE last_error END AS result
+                       FROM action_outbox WHERE action_type='VMWARE_RESTART'
+                       AND (status='dead' OR (status='succeeded' AND last_error IN ('RESET_OK','START_OK')))
+                       ORDER BY updated_at DESC LIMIT ?""", (limit,))]
+            found = [row for row in rows if engine.match_recovery_result(row["result"])]
+            return ok({"analysis_only": True, "preview": "vmware_results", "scanned": len(rows),
+                       "matched": len(found), "match_rate": round(len(found) / len(rows), 4) if rows else 0,
+                       "samples": found[:50]})
+        if trigger in {"asset_online", "asset_offline"}:
+            with db.connect() as conn:
+                assets = [dict(row) for row in conn.execute(
+                    "SELECT ip,kind,site,name,last_checked_at FROM hosts WHERE " + MONITORED_HOST +
+                    " ORDER BY last_checked_at DESC LIMIT ?", (limit,))]
+            found = [asset for asset in assets if engine.match_asset(trigger, asset)]
+            return ok({"analysis_only": True, "preview": "asset_inventory", "scanned": len(assets),
+                       "matched": len(found), "match_rate": round(len(found) / len(assets), 4) if assets else 0,
+                       "samples": found[:50]})
         with db.connect() as conn:
             rows = [dict(row) for row in conn.execute(
-                """SELECT e.*,d.decision,d.window_count,d.location FROM security_events e
+                """SELECT e.*,d.decision,d.rule_id,d.window_count,d.location FROM security_events e
                    JOIN policy_decisions d ON d.event_id=e.id ORDER BY e.occurred_at DESC LIMIT ?""", (limit,))]
-        engine, matched = PlaybookEngine([definition]), []
-        for row in rows:
-            event = SecurityEvent(row["source"], row["device_id"], row["event_type"],
-                                  datetime.fromisoformat(row["occurred_at"].replace("Z", "+00:00")),
-                                  row["src_ip"], row["dst_ip"], row["category"], row["vendor_category"],
-                                  row["severity"], json.loads(row["attributes_json"] or "{}"), id=row["id"])
-            threat = event.attributes.get("threat_intel", {})
-            hit = engine.match_auto_close(event, PlaybookContext(
-                row["decision"], row["window_count"], row["location"],
-                tuple(threat.get("tags", [])), int(threat.get("confidence", 0))))
-            if hit and len(matched) < 50:
-                matched.append({"event_id": event.id, "time": row["occurred_at"], "source": event.source,
-                                "src_ip": event.src_ip, "category": event.category,
-                                "severity": event.severity, "decision": row["decision"]})
+        matched = []
         total_matches = 0
         for row in rows:
+            if trigger == "whitelist_alert_created" and not str(row["rule_id"]).startswith("whitelist:"):
+                continue
+            if trigger == "review_created" and (row["decision"] != "MANUAL_REVIEW" or
+                                                  str(row["rule_id"]).startswith("playbook:")):
+                continue
+            if trigger == "block_proposed" and row["decision"] != "BLOCK" and not (
+                row["decision"] == "MANUAL_REVIEW" and str(row["rule_id"]).startswith("playbook:")
+            ):
+                continue
+            if trigger in {"event_received", "alert_created"}:
+                if row["rule_id"] == "observation-mode" or str(row["rule_id"]).startswith("whitelist:"):
+                    continue
+                if trigger == "alert_created" and row["decision"] == "IGNORE":
+                    continue
             event = SecurityEvent(row["source"], row["device_id"], row["event_type"],
                                   datetime.fromisoformat(row["occurred_at"].replace("Z", "+00:00")),
                                   row["src_ip"], row["dst_ip"], row["category"], row["vendor_category"],
-                                  row["severity"], json.loads(row["attributes_json"] or "{}"), id=row["id"])
+                                  row["severity"], json.loads(row["attributes_json"] or "{}"), id=row["id"],
+                                  received_at=datetime.fromisoformat(row["received_at"].replace("Z", "+00:00")))
             threat = event.attributes.get("threat_intel", {})
-            if engine.match_auto_close(event, PlaybookContext(row["decision"], row["window_count"], row["location"],
-                                                               tuple(threat.get("tags", [])),
-                                                               int(threat.get("confidence", 0)))):
-                total_matches += 1
+            hit = engine.match_event(event, PlaybookContext(
+                row["decision"], row["window_count"], row["location"],
+                tuple(threat.get("tags", [])), int(threat.get("confidence", 0)), row["rule_id"]), trigger)
+            if not hit:
+                continue
+            total_matches += 1
+            if len(matched) < 50:
+                matched.append({"event_id": event.id, "time": row["occurred_at"], "source": event.source,
+                                "src_ip": event.src_ip, "dst_ip": event.dst_ip, "category": event.category,
+                                "device_id": event.device_id, "location": row["location"],
+                                "severity": event.severity, "decision": row["decision"]})
         return ok({"analysis_only": True, "scanned": len(rows), "matched": total_matches,
                    "match_rate": round(total_matches / len(rows), 4) if rows else 0, "samples": matched})
 
@@ -1330,6 +1833,21 @@ def create_app(settings=None, db=None) -> Flask:
             audit(conn, g.identity.name, "disable", "whitelist", str(entry_id), reason,
                   dict(row), {"enabled": False})
         return ok({"id": entry_id, "enabled": False})
+
+    @app.delete("/api/v1/whitelist/<int:entry_id>/local")
+    @require_role("operator")
+    def delete_local_whitelist(entry_id):
+        body = request.get_json(silent=True) or {}
+        reason = str(body.get("reason", "")).strip()
+        if not 1 <= len(reason) <= 300:
+            return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "请填写 1 至 300 字的删除原因"}}), 400
+        with db.transaction(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM whitelist_entries WHERE id=?", (entry_id,)).fetchone()
+            if not row:
+                return jsonify({"error": {"code": "NOT_FOUND", "message": "本地白名单不存在"}}), 404
+            conn.execute("DELETE FROM whitelist_entries WHERE id=?", (entry_id,))
+            audit(conn, g.identity.name, "delete_local", "whitelist", str(entry_id), reason, dict(row), None)
+        return ok({"id": entry_id, "status": "deleted"})
 
     register_soc_features(app, db, settings, require_role, ok, paged_query, audit)
     return app

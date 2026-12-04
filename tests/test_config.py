@@ -27,3 +27,33 @@ def test_configuration_root_must_be_mapping(tmp_path):
     invalid.write_text("- not\n- a\n- mapping\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="root must be a mapping"):
         load_settings(str(invalid))
+
+
+def test_packaged_defaults_use_writable_runtime_root(tmp_path, monkeypatch):
+    from monitor.common.rules import RuleLoader
+
+    home = tmp_path / "home with spaces"
+    home.mkdir()
+    monkeypatch.setenv("MONITOR_ROOT", str(home))
+    for name in ("MONITOR_CONFIG", "MONITOR_DEVICES_CONFIG", "MONITOR_DB_PATH", "MONITOR_DATA_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    settings = load_settings()
+    assert settings.runtime_root == home
+    assert settings.database_path == Path.home() / ".monitor3" / "monitor.db"
+    assert settings.data_dir == Path.home() / ".monitor3"
+    assert RuleLoader(settings).load()["defaults"]
+    monkeypatch.setenv("MONITOR_DATA_DIR", "./state")
+    assert settings.database_path == home / "state" / "monitor.db"
+    monkeypatch.setenv("MONITOR_DB_PATH", "./overrides/custom.db")
+    assert settings.database_path == home / "overrides" / "custom.db"
+
+
+def test_device_overlay_uses_runtime_root_and_requires_mapping(tmp_path, monkeypatch):
+    monkeypatch.setenv("MONITOR_ROOT", str(tmp_path))
+    monkeypatch.setenv("MONITOR_DEVICES_CONFIG", "devices.yaml")
+    path = tmp_path / "devices.yaml"
+    path.write_text("devices: [{id: test-device}]", encoding="utf-8")
+    assert load_settings().device("test-device")["id"] == "test-device"
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"mapping: .*devices.yaml"):
+        load_settings()

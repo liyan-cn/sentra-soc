@@ -20,7 +20,7 @@ def test_job_persists_progress_and_retries_save_without_rescan(tmp_path):
     probe=Mock(return_value={'online':True,'tcp':{'22':True},'detail':'simulated'})
     save=Mock(side_effect=[RuntimeError('database busy'),{'created':2,'existing':0}])
     jobs=DiscoveryJobs(db,probe,save)
-    job=jobs.submit({'network':'172.16.20.0/30'},'default','admin')
+    job=jobs.submit({'network':'10.40.20.0/30'},'default','admin')
     result=wait_job(jobs,job)
     assert result['status']=='save_failed' and result['progress']==2
     assert jobs.get(job['id'],'another-workspace') is None

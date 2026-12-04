@@ -6,36 +6,80 @@ import logging
 import sqlite3
 import uuid
 from pathlib import Path
+from threading import Event, Thread
 
 from monitor.common.logging import configure_logging
+from monitor.common.log_inputs import (
+    directory_source_ip, discovery_root, disabled_log_device, effective_input, input_settings, is_vpn_device,
+    registered_log_devices,
+)
 from monitor.common.playbooks import PlaybookLoader
 from monitor.common.rules import RuleLoader
-from monitor.discovery import PARSER_SOURCES, discover_source_dirs, fingerprint, tail_samples
+from monitor.discovery import CONFIGURED_DISCOVERY, PARSER_SOURCES, VISIBLE_DISCOVERY, discover_source_dirs, fingerprint, tail_samples
 from monitor.parsers import get_parser
 from monitor.plugins.builtins import create_registry
 from monitor.services.event_service import EventService
 from monitor.sources import FileTailSource
 from monitor.domain.models import utc_now
 from monitor.workers.collector_worker import enrich_event, record_failure
+from monitor.workers import collector_worker, vpn_worker
 from .runtime import build_runtime, heartbeat, install_shutdown_handlers
 
 
-def configured_source_ips(settings) -> set[str]:
-    result = set()
-    for device in settings.raw.get("devices", []):
-        glob = str(device.get("log_glob", ""))
-        for part in Path(glob).parts:
-            if part.count(".") == 3:
-                result.add(part)
-    return result
+def configured_source_ips(settings, overrides) -> set[str]:
+    known = set(overrides.get("ignored_discovery", []))
+    for device in registered_log_devices(settings, overrides).values():
+        for configuration in (device, effective_input(device, overrides)):
+            address = directory_source_ip(configuration["log_glob"])
+            if address:
+                known.add(address)
+    return known
+
+
+class ManagedCollectors:
+    def __init__(self, runtime, logger):
+        self.runtime = runtime
+        self.logger = logger
+        self.workers = {}
+
+    def refresh(self):
+        settings, db, _ = self.runtime
+        with db.connect() as conn:
+            overrides = input_settings(conn)
+        wanted = {key: device for key, device in registered_log_devices(settings, overrides).items()
+                  if device.get("registered_in_web") and not disabled_log_device(overrides, key)}
+        for key, (config, stopping, thread) in list(self.workers.items()):
+            if not thread.is_alive():
+                self.workers.pop(key)
+            elif wanted.get(key) != config:
+                stopping.set()
+        for key, device in wanted.items():
+            if key in self.workers:
+                continue
+            stopping = Event()
+            thread = Thread(target=self.collect, args=(device, stopping), name=f"log-source:{key}", daemon=True)
+            self.workers[key] = (device, stopping, thread)
+            thread.start()
+
+    def collect(self, device, stopping):
+        worker = vpn_worker if is_vpn_device(device) else collector_worker
+        try:
+            worker.run(device["id"], runtime=self.runtime, stopping=stopping, managed_device=device)
+        except Exception:
+            self.logger.exception("Web-managed collector failed", extra={"device": device["id"]})
+
+    def close(self):
+        for _, stopping, _ in self.workers.values():
+            stopping.set()
+        for _, _, thread in self.workers.values():
+            thread.join(timeout=1)
 
 
 def scan(settings, db) -> dict[str, int]:
     cfg = settings.section("discovery")
-    root = Path(cfg.get("syslog_root", "/home/syslog"))
-    high_confidence = float(cfg.get("auto_observe_confidence", 0.9))
-    minimum_candidates = int(cfg.get("minimum_candidate_lines", 3))
-    known = configured_source_ips(settings)
+    root = Path(discovery_root(settings))
+    with db.connect() as conn:
+        known = configured_source_ips(settings, input_settings(conn))
     created = updated = 0
     now = utc_now().isoformat()
     for source_ip, directory in discover_source_dirs(root):
@@ -44,8 +88,6 @@ def scan(settings, db) -> dict[str, int]:
         samples = tail_samples(directory, int(cfg.get("sample_lines", 300)),
                                int(cfg.get("sample_max_bytes", 2_000_000)))
         result = fingerprint(samples, "auto-" + source_ip.replace(".", "-"))
-        status = ("observing" if result.parser and result.confidence >= high_confidence
-                  and result.candidate_count >= minimum_candidates else "pending")
         log_glob = str(directory / "*.log")
         generated = json.dumps({"id": "auto-" + source_ip.replace(".", "-"), "source_ip": source_ip,
                                 "parser": result.parser, "source": result.source,
@@ -62,7 +104,7 @@ def scan(settings, db) -> dict[str, int]:
                         (id,source_ip,status,parser,source,confidence,sample_count,candidate_count,parsed_count,
                          parse_success_rate,field_completeness,log_glob,config_json,first_seen_at,last_seen_at)
                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (str(uuid.uuid4()), source_ip, status, result.parser, result.source, result.confidence,
+                        (str(uuid.uuid4()), source_ip, "pending", result.parser, result.source, result.confidence,
                          result.sample_count, result.candidate_count, result.parsed_count, result.parse_success_rate,
                          result.field_completeness, log_glob, generated, now, now),
                     )
@@ -83,12 +125,11 @@ def scan(settings, db) -> dict[str, int]:
                     source = PARSER_SOURCES.get(parser) if parser else result.source
                     persisted_config = json.loads(generated)
                     persisted_config.update({"parser": parser, "source": source})
-                    next_status = status if row["status"] in ("pending", "error") and not row["parser"] else row["status"]
                     conn.execute(
-                        """UPDATE discovered_devices SET status=?,parser=?,source=?,confidence=?,sample_count=?,
+                        """UPDATE discovered_devices SET parser=?,source=?,confidence=?,sample_count=?,
                         candidate_count=?,parsed_count=?,parse_success_rate=?,field_completeness=?,log_glob=?,
                         config_json=?,last_seen_at=?,last_error=NULL WHERE id=?""",
-                        (next_status, parser, source, result.confidence, result.sample_count, result.candidate_count,
+                        (parser, source, result.confidence, result.sample_count, result.candidate_count,
                          result.parsed_count, result.parse_success_rate, result.field_completeness, log_glob,
                          json.dumps(persisted_config, ensure_ascii=False), now, row["id"]),
                     )
@@ -104,7 +145,8 @@ def collect_once(settings, db, rules, playbooks, playbook_version, geo, intel, l
     processed = 0
     with db.connect() as conn:
         devices = [dict(row) for row in conn.execute(
-            "SELECT * FROM discovered_devices WHERE status IN ('observing','active') AND parser IS NOT NULL")]
+            "SELECT * FROM discovered_devices WHERE status IN ('observing','active') AND parser IS NOT NULL AND "
+            + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY)]
     for device in devices:
         try:
             device_id = "auto-" + device["source_ip"].replace(".", "-")
@@ -149,7 +191,8 @@ def collect_once(settings, db, rules, playbooks, playbook_version, geo, intel, l
 
 
 def run(once: bool = False):
-    settings, db, _ = build_runtime()
+    runtime = build_runtime()
+    settings, db, _ = runtime
     stopping = install_shutdown_handlers()
     logger = logging.getLogger("discovery-worker")
     rules_loader, playbook_loader = RuleLoader(settings), PlaybookLoader(settings, database=db)
@@ -159,20 +202,26 @@ def run(once: bool = False):
     intel_cfg = settings.section("threat_intelligence")
     intel = registry.load("threat_intel", str(intel_cfg.get("provider", "static")))(intel_cfg)
     totals = {"discovered": 0, "processed": 0}
-    while not stopping.is_set():
-        try:
-            report = scan(settings, db)
-            totals["discovered"] += report["created"]
-            rules, playbooks = rules_loader.load(), playbook_loader.load()
-            totals["processed"] += collect_once(settings, db, rules, playbooks, playbook_loader.version,
-                                                 geo, intel, logger)
-            heartbeat(db, "discovery-worker", details={**totals, **report})
-        except Exception as exc:
-            logger.exception("device discovery cycle failed")
-            heartbeat(db, "discovery-worker", "degraded", {**totals, "last_error": str(exc)[:500]})
-        if once:
-            return
-        stopping.wait(float(settings.section("discovery").get("scan_interval_seconds", 15)))
+    managed = ManagedCollectors(runtime, logger)
+    try:
+        while not stopping.is_set():
+            try:
+                if not once:
+                    managed.refresh()
+                report = scan(settings, db)
+                totals["discovered"] += report["created"]
+                rules, playbooks = rules_loader.load(), playbook_loader.load()
+                totals["processed"] += collect_once(settings, db, rules, playbooks, playbook_loader.version,
+                                                     geo, intel, logger)
+                heartbeat(db, "discovery-worker", details={**totals, **report})
+            except Exception as exc:
+                logger.exception("device discovery cycle failed")
+                heartbeat(db, "discovery-worker", "degraded", {**totals, "last_error": str(exc)[:500]})
+            if once:
+                return
+            stopping.wait(float(settings.section("discovery").get("scan_interval_seconds", 15)))
+    finally:
+        managed.close()
 
 
 def main():

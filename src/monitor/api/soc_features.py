@@ -9,14 +9,30 @@ import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import requests
 from flask import Response, g, jsonify, request
 
 from monitor.workers.host_worker import ping, tcp_connect
-from monitor.infrastructure.notification_settings import encrypt_secret
+from monitor.infrastructure.notification_settings import build_channel_notifier, decrypt_secret, encrypt_secret
+from monitor.infrastructure.offline_geo import MAX_XDB_BYTES, install_xdb, xdb_status
+from monitor.plugins.builtins import create_registry
 from monitor.common.retention import effective_retention, RETENTION_DEFAULTS
+from monitor.common.log_inputs import (
+    VPN_WINDOW_PRESETS, audit_pattern, directory_source_ip,
+    disabled_log_device, effective_input, input_settings, is_vpn_device,
+    log_input_roots, log_pattern, registered_log_devices, registration_roots,
+    validate_log_directory, vpn_window_seconds,
+)
+from monitor.discovery import CONFIGURED_DISCOVERY, VISIBLE_DISCOVERY
+from monitor.services.log_source_registry import device_patterns, export_source, overlapping_patterns, source_definition
 from monitor.services.asset_discovery_jobs import DiscoveryJobs, validate_network
+from monitor.services.offline_reminders import REMINDER_DEFAULTS_PREFIX, workspace_reminder_rule
+from monitor.services import notification_templates
+from monitor.services.vmware_recovery import (
+    WEB_RECORD_PREFIX, binding, prepared, read_web_target, recovery_target, web_target_settings,
+)
 
 
 WORKSPACE_ID = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
@@ -37,6 +53,27 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
 
     def body_json():
         return request.get_json(silent=True) or {}
+
+    @app.get("/api/v1/data/ip-geolocation")
+    @require_role("admin")
+    def offline_geo_status():
+        return ok({"databases": [xdb_status(db, family) for family in (4, 6)],
+                   "maximum_bytes": MAX_XDB_BYTES})
+
+    @app.put("/api/v1/data/ip-geolocation")
+    @require_role("admin")
+    def upload_offline_geo():
+        request.max_content_length = MAX_XDB_BYTES
+        if request.mimetype != "application/octet-stream":
+            return invalid("请上传原始 XDB 文件")
+        try:
+            result = install_xdb(db, request.stream)
+        except (ValueError, OSError) as error:
+            return invalid(str(error) if isinstance(error, ValueError) else "地址库写入失败，请检查数据目录权限")
+        with db.transaction(immediate=True) as conn:
+            audit(conn, g.identity.name, "upload", "geoip_database", str(result["family"]),
+                  "更新离线 IP 地址库", after=result)
+        return ok(result)
 
     @app.get('/api/v1/data/backup-status')
     @require_role('admin')
@@ -185,6 +222,274 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
         return paged_query("SELECT * FROM soc_assets" + where_clause(clauses) +  # SQL structure uses fixed internal identifiers/clauses; values are bound separately.  # nosec B608
                            " ORDER BY criticality DESC,updated_at DESC", tuple(params))
 
+    @app.post("/api/v1/assets/batch-delete")
+    @require_role("operator")
+    def assets_batch_delete():
+        body = body_json(); ids = body.get("ids")
+        if not isinstance(ids, list) or not ids or len(ids) > 200:
+            return invalid("请选择 1-200 项资产后再删除")
+        ids = list(dict.fromkeys(str(item).strip() for item in ids if str(item).strip()))
+        if not ids or len(ids) > 200:
+            return invalid("资产 ID 列表无效")
+        ws = workspace_id(); placeholders = ",".join("?" for _ in ids)
+        with db.transaction(immediate=True) as conn:
+            rows = conn.execute(
+                f"SELECT id,name,ip,asset_type,source FROM soc_assets WHERE workspace_id=? AND id IN ({placeholders})",
+                (ws, *ids),
+            ).fetchall()
+            if len(rows) != len(ids):
+                return invalid("部分资产不存在或不属于当前工作空间，未执行删除", 404)
+            audit(conn, g.identity.name, "batch_delete", "asset", "bulk",
+                  str(body.get("reason", "Web 批量删除资产"))[:500],
+                  [dict(row) for row in rows], {"deleted_count": len(rows), "ids": ids})
+            conn.executemany("DELETE FROM runtime_settings WHERE name=?",
+                             ((WEB_RECORD_PREFIX + item_id,) for item_id in ids))
+            conn.execute(f"DELETE FROM soc_assets WHERE workspace_id=? AND id IN ({placeholders})", (ws, *ids))
+        return ok({"deleted": len(ids), "ids": ids})
+
+    @app.get("/api/v1/assets/offline-reminder-defaults")
+    @require_role("viewer")
+    def get_asset_reminder_defaults():
+        with db.connect() as conn:
+            return ok(workspace_reminder_rule(conn, workspace_id()))
+
+    @app.put("/api/v1/assets/offline-reminder-defaults")
+    @require_role("operator")
+    def set_asset_reminder_defaults():
+        ws = workspace_id()
+        if not workspace_exists(ws):
+            return invalid("工作空间不存在", 404)
+        body = body_json()
+        mode = body.get("mode") if isinstance(body, dict) else None
+        if mode == "duration":
+            hours = body.get("delay_hours")
+            if type(hours) is not int or not 1 <= hours <= 720:
+                return invalid("离线时长须为 1 到 720 小时之间的整数")
+            rule = {"mode": mode, "delay_hours": hours}
+        elif mode == "daily":
+            daily_time = body.get("daily_time")
+            if not isinstance(daily_time, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", daily_time):
+                return invalid("请输入有效的北京时间，格式为 HH:mm")
+            rule = {"mode": mode, "daily_time": daily_time}
+        else:
+            return invalid("请选择离线时长或每日固定时间")
+        timestamp = now()
+        with db.transaction(immediate=True) as conn:
+            before = workspace_reminder_rule(conn, ws)
+            if before and {k: v for k, v in before.items() if k != "updated_at"} == rule:
+                return ok(before)
+            conn.execute(
+                """INSERT INTO runtime_settings(name,value_json,updated_at) VALUES(?,?,?)
+                ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                (REMINDER_DEFAULTS_PREFIX + ws, json.dumps(rule), timestamp),
+            )
+            audit(conn, g.identity.name, "configure", "host_offline_reminder_defaults", ws,
+                  "设置统一离线提醒", before, rule)
+        return ok({**rule, "updated_at": timestamp})
+
+    @app.delete("/api/v1/assets/offline-reminder-defaults")
+    @require_role("operator")
+    def disable_asset_reminder_defaults():
+        ws = workspace_id()
+        with db.transaction(immediate=True) as conn:
+            before = workspace_reminder_rule(conn, ws)
+            if before:
+                conn.execute("DELETE FROM runtime_settings WHERE name=?", (REMINDER_DEFAULTS_PREFIX + ws,))
+                audit(conn, g.identity.name, "disable", "host_offline_reminder_defaults", ws,
+                      "停用统一离线提醒", before)
+        return ok(None)
+
+    @app.get("/api/v1/assets/<asset_id>/offline-reminders")
+    @require_role("viewer")
+    def asset_reminders(asset_id):
+        with db.connect() as conn:
+            rows = conn.execute(
+                """SELECT r.id,r.due_at,r.note,r.status,r.updated_at,o.status AS delivery_status,
+                          n.status AS notification_status
+                FROM host_offline_reminders r JOIN soc_assets a ON a.id=r.asset_id
+                LEFT JOIN action_outbox o ON o.idempotency_key='host-offline-reminder:'||r.id
+                LEFT JOIN notification_logs n ON n.id=o.id
+                WHERE a.id=? AND a.workspace_id=?
+                ORDER BY (r.status='pending') DESC,r.due_at DESC LIMIT 20""",
+                (asset_id, workspace_id()),
+            ).fetchall()
+        return ok([dict(row) for row in rows])
+
+    @app.get("/api/v1/assets/<asset_id>/offline-reminder-rule")
+    @require_role("viewer")
+    def read_asset_reminder_rule(asset_id):
+        with db.connect() as conn:
+            row = conn.execute(
+                """SELECT r.delay_hours,r.note,r.updated_at
+                FROM soc_assets a LEFT JOIN host_offline_reminder_rules r ON r.asset_id=a.id
+                WHERE a.id=? AND a.workspace_id=?""", (asset_id, workspace_id()),
+            ).fetchone()
+        if not row:
+            return invalid("资产不存在", 404)
+        return ok(dict(row) if row["delay_hours"] is not None else None)
+
+    @app.put("/api/v1/assets/<asset_id>/offline-reminder-rule")
+    @require_role("operator")
+    def save_asset_reminder_rule(asset_id):
+        body = body_json()
+        if not isinstance(body, dict):
+            return invalid("提醒设置格式无效")
+        hours = body.get("delay_hours")
+        if type(hours) is not int or not 1 <= hours <= 720:
+            return invalid("离线时长须为 1 到 720 小时之间的整数")
+        note = body.get("note", "")
+        if not isinstance(note, str) or len(note) > 300:
+            return invalid("备忘最多 300 字")
+        note = note.strip()
+        timestamp = now()
+        with db.transaction(immediate=True) as conn:
+            asset = conn.execute(
+                "SELECT ip,source,attributes_json FROM soc_assets WHERE id=? AND workspace_id=?",
+                (asset_id, workspace_id()),
+            ).fetchone()
+            if not asset:
+                return invalid("资产不存在", 404)
+            if (not asset["ip"] or asset["source"] != "host-monitor"
+                    or not json.loads(asset["attributes_json"] or "{}").get("monitor_enabled", True)):
+                return invalid("请先为该 IP 启用持续存活监控", 409)
+            conn.execute(
+                """INSERT INTO host_offline_reminder_rules(asset_id,delay_hours,note,updated_at)
+                VALUES(?,?,?,?) ON CONFLICT(asset_id) DO UPDATE SET delay_hours=excluded.delay_hours,
+                note=excluded.note,updated_at=excluded.updated_at""",
+                (asset_id, hours, note, timestamp),
+            )
+            audit(conn, g.identity.name, "configure", "host_offline_reminder_rule", asset_id,
+                  "设置持续离线提醒", None, {"delay_hours": hours})
+        return ok({"delay_hours": hours, "note": note, "updated_at": timestamp})
+
+    @app.delete("/api/v1/assets/<asset_id>/offline-reminder-rule")
+    @require_role("operator")
+    def disable_asset_reminder_rule(asset_id):
+        with db.transaction(immediate=True) as conn:
+            changed = conn.execute(
+                """DELETE FROM host_offline_reminder_rules WHERE asset_id=?
+                AND EXISTS (SELECT 1 FROM soc_assets WHERE id=? AND workspace_id=?)""",
+                (asset_id, asset_id, workspace_id()),
+            ).rowcount
+            if not changed:
+                return invalid("当前工作空间内没有此设备的提醒规则", 404)
+            audit(conn, g.identity.name, "disable", "host_offline_reminder_rule", asset_id, "停用持续离线提醒")
+        return ok({"enabled": False})
+
+    @app.delete("/api/v1/assets/<asset_id>/offline-reminders/<reminder_id>")
+    @require_role("operator")
+    def cancel_asset_reminder(asset_id, reminder_id):
+        with db.transaction(immediate=True) as conn:
+            changed = conn.execute(
+                """UPDATE host_offline_reminders SET status='cancelled',updated_at=?
+                WHERE id=? AND asset_id=? AND status='pending'
+                  AND EXISTS (SELECT 1 FROM soc_assets WHERE id=? AND workspace_id=?)""",
+                (now(), reminder_id, asset_id, asset_id, workspace_id()),
+            ).rowcount
+            if not changed:
+                return invalid("仅可取消当前工作空间内待检查的提醒", 409)
+            audit(conn, g.identity.name, "cancel", "host_offline_reminder", reminder_id, "取消下线提醒")
+        return ok({"id": reminder_id, "status": "cancelled"})
+
+    @app.get("/api/v1/assets/<asset_id>/vmware-recovery")
+    @require_role("viewer")
+    def read_vmware_recovery(asset_id):
+        with db.connect() as conn:
+            asset = conn.execute("SELECT * FROM soc_assets WHERE id=? AND workspace_id=?",
+                                 (asset_id, workspace_id())).fetchone()
+            if not asset:
+                return invalid("资产不存在", 404)
+            latest = conn.execute(
+                """SELECT status,last_error,updated_at FROM action_outbox
+                   WHERE aggregate_type='vmware_recovery' AND aggregate_id=?
+                   ORDER BY created_at DESC LIMIT 1""", (asset_id,)).fetchone()
+            web = read_web_target(conn, settings, asset_id)
+            rule = conn.execute("SELECT delay_hours FROM host_offline_reminder_rules WHERE asset_id=?",
+                                (asset_id,)).fetchone()
+            defaults = None if rule else workspace_reminder_rule(conn, asset["workspace_id"])
+        attrs = json.loads(asset["attributes_json"] or "{}")
+        saved = attrs.get("vmware_recovery") or {}
+        target = recovery_target(settings, asset, attrs, web)
+        trigger = {"mode": "duration", "delay_hours": rule["delay_hours"], "scope": "asset"} if rule else None
+        if defaults:
+            trigger = {"scope": "workspace", "mode": defaults["mode"]}
+            key = "daily_time" if defaults["mode"] == "daily" else "delay_hours"
+            trigger[key] = defaults[key]
+        return ok({"enabled": bool(saved), "ready": prepared(target),
+                   "bound": bool(target and saved.get("binding") == binding(target)),
+                   "trigger": trigger,
+                   "last_run": dict(latest) if latest else None})
+
+    @app.put("/api/v1/assets/<asset_id>/vmware-recovery")
+    @require_role("admin")
+    def set_vmware_recovery(asset_id):
+        body = body_json()
+        enabled = body.get("enabled") if isinstance(body, dict) else None
+        if type(enabled) is not bool:
+            return invalid("请选择是否启用 VMware 自动恢复")
+        with db.transaction(immediate=True) as conn:
+            asset = conn.execute("SELECT * FROM soc_assets WHERE id=? AND workspace_id=?",
+                                 (asset_id, workspace_id())).fetchone()
+            if not asset:
+                return invalid("资产不存在", 404)
+            attrs = json.loads(asset["attributes_json"] or "{}")
+            previous = attrs.pop("vmware_recovery", None)
+            if enabled:
+                target = recovery_target(settings, asset, attrs, read_web_target(conn, settings, asset_id))
+                if not prepared(target):
+                    return invalid("请先在监控服务器配置该虚拟机的宿主机、WinRM 证书及凭据", 409)
+                target_binding = binding(target)
+                attrs["vmware_recovery"] = (previous if previous and previous.get("binding") == target_binding
+                                            else {"binding": target_binding, "approval": str(uuid.uuid4())})
+            conn.execute("UPDATE soc_assets SET attributes_json=?,updated_at=? WHERE id=?",
+                         (json.dumps(attrs, ensure_ascii=False), now(), asset_id))
+            audit(conn, g.identity.name, "configure", "vmware_recovery", asset_id,
+                  "设置持续离线后的 VMware 自动恢复", {"enabled": bool(previous)}, {"enabled": enabled})
+        return ok({"enabled": enabled})
+
+    @app.route("/api/v1/assets/<asset_id>/vmware-recovery/config", methods=["GET", "PUT"])
+    @require_role("admin")
+    def vmware_recovery_config(asset_id):
+        secure_configuration = request.is_secure or (
+            request.remote_addr in {"127.0.0.1", "::1"}
+            and request.host.split(":", 1)[0] in {"localhost", "127.0.0.1"})
+        with db.transaction(immediate=request.method == "PUT") as conn:
+            asset = conn.execute("SELECT * FROM soc_assets WHERE id=? AND workspace_id=?",
+                                 (asset_id, workspace_id())).fetchone()
+            if not asset:
+                return invalid("资产不存在", 404)
+            attrs = json.loads(asset["attributes_json"] or "{}")
+            web = read_web_target(conn, settings, asset_id) or {}
+            if request.method == "GET":
+                host_ip = attrs.get("physical_host_ip") or ""
+                if web.get("host_ip") != host_ip:
+                    web = {}
+                return ok({"host_ip": host_ip, "username": web.get("username", ""), "vmx": web.get("vmx", ""),
+                           "has_password": bool(web.get("password")), "has_certificate": bool(web.get("ca_pem")),
+                           "secure_configuration": secure_configuration,
+                           "monitored": asset["source"] == "host-monitor" and attrs.get("monitor_enabled", True)})
+            body = body_json()
+            if not isinstance(body, dict):
+                return invalid("配置格式无效")
+            if not secure_configuration:
+                return invalid("请通过 HTTPS 或本机 SSH 隧道打开 Monitor，再保存宿主机凭据", 403)
+            try:
+                target = web_target_settings(asset, attrs, body, web)
+            except ValueError as exc:
+                return invalid(str(exc))
+            if not web or any(target[key] != web.get(key) for key in target):
+                timestamp = now()
+                conn.execute(
+                    """INSERT INTO runtime_settings(name,value_json,updated_at) VALUES(?,?,?)
+                       ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                    (WEB_RECORD_PREFIX + asset_id, json.dumps({"secret": encrypt_secret(settings, target)}), timestamp))
+                attrs.pop("vmware_recovery", None)
+                conn.execute("UPDATE soc_assets SET attributes_json=?,updated_at=? WHERE id=?",
+                             (json.dumps(attrs, ensure_ascii=False), timestamp, asset_id))
+                audit(conn, g.identity.name, "configure", "vmware_recovery", asset_id, "保存 VMware 宿主机配置",
+                      None, {"host_ip": target["host_ip"], "enabled": False})
+            return ok({"saved": True})
+
     @app.post("/api/v1/assets/network-inventory")
     @require_role("admin")
     def assets_network_inventory_import():
@@ -264,6 +569,7 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
             return invalid("资产名称、类型、重要性或工作空间无效")
         item_id, timestamp = str(uuid.uuid4()), now()
         attributes = body.get("attributes", {}) if isinstance(body.get("attributes", {}), dict) else {}
+        attributes.pop("vmware_recovery", None)
         tags = body.get("tags", attributes.get("tags", []))
         if isinstance(tags, str):
             tags = [item.strip() for item in re.split(r"[,，]", tags) if item.strip()]
@@ -293,7 +599,7 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
         if monitor_enabled and (not ip or not methods or ("tcp" in methods and not ports)):
             return invalid("启用在线监控时必须配置有效 IP 和探测方式")
         probe.update({"methods": methods, "ports": ports,
-                      "success_policy": "all" if probe.get("success_policy") == "all" else "any",
+                      "success_policy": "any",
                       "failures": max(2, min(20, int(probe.get("failures", 4))))})
         attributes.update({"monitor_enabled": monitor_enabled, "probe": probe})
         if monitor_enabled:
@@ -370,7 +676,7 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
         if monitor_enabled and (not before["ip"] or not methods or ("tcp" in methods and not ports)):
             return invalid("启用在线监控时必须配置有效 IP 和探测方式")
         probe = {**probe, "methods": methods, "ports": ports,
-                 "success_policy": "all" if probe.get("success_policy") == "all" else "any",
+                 "success_policy": "any",
                  "failures": failures, "timeout_seconds": timeout}
         attrs.update({"monitor_enabled": monitor_enabled, "probe": probe})
         probe_result = _probe_asset(before["ip"], probe) if monitor_enabled else None
@@ -380,6 +686,11 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
             current = conn.execute("SELECT * FROM soc_assets WHERE id=? AND workspace_id=?", (item_id, ws)).fetchone()
             if not current:
                 return invalid("资产不存在", 404)
+            current_attrs = json.loads(current["attributes_json"] or "{}")
+            attrs.pop("vmware_recovery", None)
+            if (current_attrs.get("vmware_recovery") and monitor_enabled and asset_type == "virtual"
+                    and attrs.get("physical_host_ip") == current_attrs.get("physical_host_ip")):
+                attrs["vmware_recovery"] = current_attrs["vmware_recovery"]
             timestamp = now()
             source = "host-monitor" if monitor_enabled else current["source"]
             status = "online" if monitor_enabled else current["status"]
@@ -422,7 +733,7 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
                 online, detail = tcp_connect(ip, port, float(probe.get("timeout_seconds", 5)))
                 results.append(online); details.append(detail)
                 tcp_results[str(port)] = online
-        online = all(results) if probe.get("success_policy") == "all" else any(results)
+        online = any(results)
         return {"online": bool(results) and online, "detail": "; ".join(details),
                 "icmp": icmp_result, "tcp": tcp_results}
 
@@ -689,6 +1000,58 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
             """ + where_clause(clauses) + " ORDER BY a.occurred_at DESC", tuple(params)  # SQL structure uses fixed internal identifiers/clauses; values are bound separately.  # nosec B608
         )
 
+    @app.get("/api/v1/alerts/<item_id>/investigation")
+    @require_role("viewer")
+    def alert_investigation(item_id):
+        ws = workspace_id()
+        with db.connect() as conn:
+            conn.execute("BEGIN")
+            alert = conn.execute("""SELECT id, title, source, src_ip, dst_ip, severity, status,
+                assignee, resolution, occurred_at, event_id, mitre_technique
+                FROM soc_alerts WHERE id=? AND workspace_id=?""", (item_id, ws)).fetchone()
+            if not alert:
+                return invalid("告警不存在", 404)
+            event = conn.execute("""SELECT id, device_id, source, category, vendor_category,
+                occurred_at, received_at FROM security_events WHERE id=?""", (alert["event_id"],)).fetchone()
+            decisions = [dict(row) for row in conn.execute("""SELECT decision, rule_id, rule_version,
+                reason, window_count, location, created_at FROM policy_decisions
+                WHERE event_id=? ORDER BY created_at DESC, id DESC LIMIT 20""", (alert["event_id"],))]
+            history = [dict(row) for row in conn.execute("""SELECT actor, action, substr(reason,1,1000) AS reason,
+                CASE WHEN json_valid(after_json) THEN json_extract(after_json,'$.status') END AS status,
+                created_at FROM audit_logs WHERE target_type='alert' AND target_id=?
+                ORDER BY id DESC LIMIT 50""", (item_id,))]
+            related = []
+            source_ip = alert["src_ip"]
+            try:
+                ipaddress.ip_address(source_ip or "")
+                occurred_at = datetime.fromisoformat(alert["occurred_at"])
+            except ValueError:
+                source_ip = None
+            if source_ip:
+                window = timedelta(hours=24)
+                related = [dict(row) for row in conn.execute("""SELECT id, title, source, dst_ip,
+                    severity, status, occurred_at FROM soc_alerts
+                    WHERE workspace_id=? AND occurred_at BETWEEN ? AND ? AND src_ip=? AND id<>?
+                    ORDER BY occurred_at DESC, id DESC LIMIT 20""",
+                    (ws, (occurred_at - window).isoformat(), (occurred_at + window).isoformat(),
+                     source_ip, item_id))]
+        return ok({"alert": dict(alert), "event": dict(event) if event else None, "decisions": decisions,
+                   "history": history, "related_alerts": related})
+
+    @app.post("/api/v1/alerts/<item_id>/investigation/notes")
+    @require_role("operator")
+    def add_alert_investigation_note(item_id):
+        body = body_json()
+        note = body.get("note") if isinstance(body, dict) else None
+        if not isinstance(note, str) or not 1 <= len(note.strip()) <= 1000:
+            return invalid("请输入 1–1000 字的研判备注")
+        with db.transaction(immediate=True) as conn:
+            if not conn.execute("SELECT 1 FROM soc_alerts WHERE id=? AND workspace_id=?",
+                                (item_id, workspace_id())).fetchone():
+                return invalid("告警不存在", 404)
+            audit(conn, g.identity.name, "investigation_note", "alert", item_id, note.strip())
+        return ok({"id": item_id})
+
     @app.post("/api/v1/alerts/batch-status")
     @require_role("operator")
     def alerts_batch_status():
@@ -949,6 +1312,345 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
                   {k: before[k] for k in RETENTION_DEFAULTS}, after)
         return ok({**after, "effective": "next_maintenance_cycle"})
 
+    def persist_log_inputs(conn, overrides):
+        conn.execute(
+            """INSERT INTO runtime_settings(name,value_json,updated_at) VALUES('log_inputs',?,?)
+            ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
+            (json.dumps(overrides, ensure_ascii=False), now()),
+        )
+
+    def discovery_log_devices(conn):
+        return [dict(row) for row in conn.execute(
+            """SELECT id,source_ip,name,source,parser,log_glob,last_seen_at,status
+               FROM discovered_devices WHERE parser IS NOT NULL AND """
+            + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY)]
+
+    def available_source_path(conn, current, overrides, device, *, importing=False):
+        key = device["id"]
+        source_ip = directory_source_ip(device["log_glob"])
+        active = [effective_input(item, overrides) for item in current.values()
+                  if item["id"] != key and not disabled_log_device(overrides, item["id"])
+                  and is_vpn_device(item) == is_vpn_device(device)]
+        discovered = [] if is_vpn_device(device) else discovery_log_devices(conn)
+        for candidate in discovered:
+            if importing and key == portable_discovery_id(candidate["source_ip"]) and (
+                candidate["parser"] == device["parser"] and candidate["log_glob"] == device["log_glob"]
+            ):
+                return False
+            if source_ip and candidate["source_ip"] == source_ip:
+                raise ValueError(f"该 IP 已通过设备接入采集：{source_ip}，请先移除旧来源")
+        if any(overlapping_patterns(pattern, other)
+               for item in active + discovered
+               for pattern in device_patterns(device) for other in device_patterns(item)):
+            raise ValueError(f"日志文件路径与现有采集源重叠：{key}")
+        return True
+
+    def portable_discovery_id(source_ip):
+        return "auto-" + source_ip.replace(".", "-").replace(":", "-")
+
+    def exclude_auto_discovery(overrides, address):
+        if address:
+            overrides["ignored_discovery"] = sorted({*overrides.get("ignored_discovery", []), address})
+
+    def register_source(conn, overrides, definition, mappings=None, *, importing=False):
+        current = registered_log_devices(settings, overrides)
+        key = definition.get("id") if isinstance(definition, dict) else None
+        before = current.get(key) if isinstance(key, str) else None
+        roots = registration_roots(settings)
+        if before and not before.get("registered_in_web"):
+            roots = sorted(set(roots) | set(log_input_roots(settings, before)))
+        device = source_definition(definition, roots, mappings)
+        source_ip = directory_source_ip(device["log_glob"])
+        if before and not importing and not disabled_log_device(overrides, key):
+            raise ValueError(f"采集源 ID 已存在：{key}")
+        if before and (is_vpn_device(before) != is_vpn_device(device) or
+                       (not is_vpn_device(device) and before["parser"] != device["parser"])):
+            raise ValueError(f"采集类型与现有来源不一致：{key}")
+
+        if not before or disabled_log_device(overrides, key) or (
+            device_patterns(effective_input(before, overrides)) != device_patterns(device)
+        ):
+            if not available_source_path(conn, current, overrides, device, importing=importing):
+                return key
+
+        if before and not before.get("registered_in_web"):
+            saved = export_source(device)
+            baseline = export_source(before)
+            changed = {field: value for field, value in saved.items() if field not in {"id", "parser"}
+                       and value != baseline.get(field)}
+            overrides.setdefault("devices", {})[key] = changed
+        else:
+            overrides.setdefault("registered_devices", {})[key] = device
+            overrides.setdefault("devices", {}).pop(key, None)
+        overrides["disabled_devices"] = [item for item in overrides.get("disabled_devices", []) if item != key]
+        if not is_vpn_device(device):
+            exclude_auto_discovery(overrides, source_ip)
+        return key
+
+    @app.get("/api/v1/log-inputs")
+    @require_role("admin")
+    def list_log_inputs():
+        with db.connect() as conn:
+            overrides = input_settings(conn)
+            discovered = discovery_log_devices(conn)
+            beats = {row["service"]: row for row in conn.execute(
+                """SELECT service,status,details_json,updated_at FROM service_heartbeats
+                WHERE service LIKE 'collector:%' OR service LIKE 'vpn:%'"""
+            )}
+        items = []
+        for device in registered_log_devices(settings, overrides).values():
+            if disabled_log_device(overrides, device["id"]):
+                continue
+            effective = effective_input(device, overrides)
+            path = Path(effective["log_glob"])
+            vpn = is_vpn_device(device)
+            item = {"id": device["id"], "name": effective.get("name") or device["id"],
+                    "parser": device.get("parser") or "VPN", "vpn": vpn,
+                    "directory": str(path.parent), "log_mask": path.name,
+                    "web_managed": effective["web_managed"],
+                    "origin": "web" if device.get("registered_in_web") else "server",
+                    "allowed_roots": [str(root) for root in log_input_roots(settings, device)]}
+            beat = beats.get(("vpn:" if vpn else "collector:") + device["id"])
+            if beat:
+                details = json.loads(beat["details_json"] or "{}")
+                reported = details.get("sources", []) if vpn else [details]
+                patterns = {source.get("pattern") for source in reported}
+                item.update({"worker_status": beat["status"], "worker_seen_at": beat["updated_at"],
+                             "pattern_applied": effective["log_glob"] in patterns and (
+                                 not vpn or audit_pattern(effective) in patterns
+                             )})
+            if vpn:
+                login = Path(audit_pattern(effective))
+                item.update({"audit_directory": str(login.parent), "audit_mask": login.name})
+            items.append(item)
+        for row in discovered:
+            path = Path(row["log_glob"])
+            items.append({"id": "discovery:" + row["id"], "name": row["name"] or row["source_ip"],
+                          "parser": row["parser"], "directory": str(path.parent), "log_mask": path.name,
+                          "vpn": False, "origin": "discovered", "worker_seen_at": row["last_seen_at"],
+                          "pattern_applied": True, "allowed_roots": []})
+        return ok({"devices": items, "vpn_window_seconds": vpn_window_seconds(settings, overrides),
+                   "vpn_window_presets": VPN_WINDOW_PRESETS,
+                   "registration_roots": [str(root) for root in registration_roots(settings)]})
+
+    @app.post("/api/v1/log-inputs/devices")
+    @require_role("admin")
+    def create_log_input():
+        try:
+            with db.transaction(immediate=True) as conn:
+                overrides = input_settings(conn)
+                definition = body_json()
+                if isinstance(definition, dict) and not definition.get("id"):
+                    definition["id"] = "web-" + uuid.uuid4().hex
+                key = register_source(conn, overrides, definition)
+                persist_log_inputs(conn, overrides)
+                audit(conn, g.identity.name, "create", "log_input", key, "新增日志采集源")
+        except ValueError as error:
+            return invalid(str(error))
+        return ok({"device_id": key})
+
+    @app.delete("/api/v1/log-inputs/devices/<device_id>")
+    @require_role("admin")
+    def remove_log_input(device_id):
+        with db.transaction(immediate=True) as conn:
+            overrides = input_settings(conn)
+            if device_id.startswith("discovery:"):
+                row = conn.execute("SELECT source_ip FROM discovered_devices WHERE id=? AND "
+                                   + CONFIGURED_DISCOVERY, (device_id.split(":", 1)[1],)).fetchone()
+                if not row:
+                    return invalid("采集设备不存在", 404)
+                exclude_auto_discovery(overrides, row["source_ip"])
+            else:
+                device = registered_log_devices(settings, overrides).get(device_id)
+                disabled = set(overrides.get("disabled_devices", []))
+                if not device and device_id not in disabled:
+                    return invalid("采集设备不存在", 404)
+                # Keep a stop marker for a still-running reader. Existing logs,
+                # sessions and checkpoints are separate from registration state.
+                disabled.add(device_id)
+                overrides["disabled_devices"] = sorted(disabled)
+                overrides.setdefault("registered_devices", {}).pop(device_id, None)
+                overrides.setdefault("devices", {}).pop(device_id, None)
+            persist_log_inputs(conn, overrides)
+            audit(conn, g.identity.name, "remove", "log_input", device_id, "移除采集源并停止后续采集")
+        return ok({"device_id": device_id})
+
+    @app.get("/api/v1/log-inputs/configuration")
+    @require_role("admin")
+    def export_log_inputs():
+        with db.connect() as conn:
+            overrides = input_settings(conn)
+            devices = [export_source(effective_input(device, overrides))
+                       for device in registered_log_devices(settings, overrides).values()
+                       if not disabled_log_device(overrides, device["id"])]
+            ids = {device["id"] for device in devices}
+            for row in discovery_log_devices(conn):
+                key = portable_discovery_id(row["source_ip"])
+                if key not in ids:
+                    devices.append(export_source({**row, "id": key, "name": row["name"] or row["source_ip"]}))
+            document = {"version": 1, "vpn_window_minutes": vpn_window_seconds(settings, overrides) // 60,
+                        "devices": devices}
+        return ok(document)
+
+    @app.post("/api/v1/log-inputs/configuration")
+    @require_role("admin")
+    def import_log_inputs():
+        body = body_json()
+        document = body.get("configuration") if isinstance(body, dict) else None
+        if not isinstance(document, dict) or type(document.get("version")) is not int or document["version"] != 1:
+            return invalid("采集配置文件版本不支持")
+        devices, minutes = document.get("devices"), document.get("vpn_window_minutes")
+        if not isinstance(devices, list) or type(minutes) is not int or minutes not in VPN_WINDOW_PRESETS:
+            return invalid("设备清单或 VPN 活跃窗口无效")
+        old_root, new_root = body.get("old_root", ""), body.get("new_root", "")
+        if not all(isinstance(root, str) and len(root) <= 500 for root in (old_root, new_root)):
+            return invalid("目录映射无效")
+        old_root, new_root = old_root.strip().replace("\\", "/").rstrip("/"), new_root.strip()
+        if bool(old_root) != bool(new_root):
+            return invalid("请同时填写原日志根目录和目标根目录")
+        mappings = (old_root, Path(new_root)) if old_root else None
+        try:
+            with db.transaction(immediate=True) as conn:
+                overrides = input_settings(conn)
+                keys = set()
+                for definition in devices:
+                    key = register_source(conn, overrides, definition, mappings, importing=True)
+                    if key in keys:
+                        raise ValueError(f"导入文件包含重复采集源 ID：{key}")
+                    keys.add(key)
+                overrides["vpn_window_minutes"] = minutes
+                persist_log_inputs(conn, overrides)
+                audit(conn, g.identity.name, "import", "log_input", "configuration", "导入采集配置",
+                      after={"devices": sorted(keys)})
+        except ValueError as error:
+            return invalid(str(error))
+        return ok({"devices": len(keys)})
+
+    @app.put("/api/v1/log-inputs/devices/<device_id>")
+    @require_role("admin")
+    def update_log_input(device_id):
+        with db.connect() as conn:
+            current = input_settings(conn)
+        device = registered_log_devices(settings, current).get(device_id)
+        if not device or disabled_log_device(current, device_id):
+            return invalid("采集设备不存在", 404)
+        body = body_json()
+        if not isinstance(body, dict):
+            return invalid("日志配置格式无效")
+        changes = {}
+        try:
+            if "name" in body:
+                name = body["name"]
+                if not isinstance(name, str) or len(name) > 80 or (name and not name.isprintable()):
+                    raise ValueError("设备名最多 80 个可显示字符")
+                name = name.strip()
+                changes["name"] = name if name != (device.get("name") or device_id) else ""
+            roots = log_input_roots(settings, device)
+            supported = {"log_mask": device["log_glob"]}
+            if is_vpn_device(device):
+                supported["audit_mask"] = audit_pattern(device)
+            for key, original in supported.items():
+                directory_key = key.removesuffix("_mask") + "_directory"
+                if directory_key in body:
+                    directory = body[directory_key]
+                    if isinstance(directory, str):
+                        directory = directory.strip()
+                    if directory not in ("", str(Path(original).parent)):
+                        directory = validate_log_directory(directory, roots)
+                        changes[directory_key] = directory
+                    else:
+                        changes[directory_key] = ""
+                if key in body:
+                    mask = body[key]
+                    if mask and mask != Path(original).name:
+                        log_pattern(original, mask)
+                    elif not isinstance(mask, str):
+                        raise ValueError("日志文件匹配规则无效")
+                    changes[key] = mask if mask != Path(original).name else ""
+        except ValueError as error:
+            return invalid(str(error))
+        with db.transaction(immediate=True) as conn:
+            overrides = input_settings(conn)
+            if registered_log_devices(settings, overrides).get(device_id) != device or disabled_log_device(overrides, device_id):
+                return invalid("采集源已变更，请刷新后再试", 409)
+            devices = overrides.setdefault("devices", {})
+            before = devices.pop(device_id, {})
+            masks = {key: value for key, value in {**before, **changes}.items() if value}
+            if masks:
+                devices[device_id] = masks
+            try:
+                prior = effective_input(device, {"devices": {device_id: before}})
+                updated = effective_input(device, overrides)
+                if device_patterns(prior) != device_patterns(updated):
+                    available_source_path(conn, registered_log_devices(settings, overrides), overrides, updated)
+                    if not is_vpn_device(device):
+                        exclude_auto_discovery(overrides, directory_source_ip(updated["log_glob"]))
+            except ValueError as error:
+                return invalid(str(error))
+            persist_log_inputs(conn, overrides)
+            audit(conn, g.identity.name, "configure", "log_input", device_id, "更新日志文件匹配规则", before, masks)
+        return ok({"device_id": device_id, "web_managed": bool(masks)})
+
+    @app.put("/api/v1/log-inputs/vpn-window")
+    @require_role("admin")
+    def update_vpn_window():
+        body = body_json()
+        minutes = body.get("minutes") if isinstance(body, dict) else None
+        if type(minutes) is not int or minutes not in VPN_WINDOW_PRESETS:
+            return invalid("VPN 近期活跃窗口只能选择 5、10 或 15 分钟")
+        with db.transaction(immediate=True) as conn:
+            overrides = input_settings(conn)
+            before = vpn_window_seconds(settings, overrides)
+            overrides["vpn_window_minutes"] = minutes
+            persist_log_inputs(conn, overrides)
+            audit(conn, g.identity.name, "configure", "vpn_window", "global", "更新 VPN 大屏活跃窗口",
+                  {"seconds": before}, {"seconds": minutes * 60})
+        return ok({"vpn_window_seconds": minutes * 60})
+
+    @app.get("/api/v1/notification-templates")
+    @require_role("admin")
+    def notification_template_list():
+        with db.connect() as conn:
+            return ok([notification_templates.view_template(conn, kind) for kind in notification_templates.TEMPLATES])
+
+    @app.put("/api/v1/notification-templates/<kind>")
+    @app.delete("/api/v1/notification-templates/<kind>")
+    @require_role("admin")
+    def notification_template_update(kind):
+        if kind not in notification_templates.TEMPLATES:
+            return invalid("通知模板类型不存在", 404)
+        key = notification_templates.PREFIX + kind
+        text = None
+        if request.method == "PUT":
+            body = body_json()
+            try:
+                text = notification_templates.validate_template(kind, body.get("text") if isinstance(body, dict) else None)
+            except ValueError as exc:
+                return invalid(str(exc))
+        with db.transaction(immediate=True) as conn:
+            before = notification_templates.configured_template(conn, kind)
+            if text is None:
+                conn.execute("DELETE FROM runtime_settings WHERE name=?", (key,))
+            else:
+                conn.execute("""INSERT INTO runtime_settings(name,value_json,updated_at) VALUES(?,?,?)
+                    ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                             (key, json.dumps(text, ensure_ascii=False), now()))
+            audit(conn, g.identity.name, "configure" if text else "reset", "notification_template", kind,
+                  "更新通知格式" if text else "恢复默认通知格式", {"text": before}, {"text": text})
+            return ok(notification_templates.view_template(conn, kind))
+
+    @app.post("/api/v1/notification-templates/<kind>/preview")
+    @require_role("admin")
+    def notification_template_preview(kind):
+        if kind not in notification_templates.TEMPLATES:
+            return invalid("通知模板类型不存在", 404)
+        body = body_json()
+        try:
+            text = notification_templates.validate_template(kind, body.get("text") if isinstance(body, dict) else None)
+        except ValueError as exc:
+            return invalid(str(exc))
+        return ok({"content": notification_templates.preview(kind, text)})
+
     @app.get("/api/v1/notification-channels")
     @require_role("admin")
     def notification_channels_list():
@@ -969,26 +1671,52 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
         if provider not in {"wechat", "smtp", "sms_webhook"}:
             return invalid("不支持的通知渠道")
         body = body_json(); ws = workspace_id(); config = body.get("config", {})
-        if not isinstance(config, dict):
+        if not isinstance(config, dict) or not isinstance(body.get("enabled", False), bool):
             return invalid("通知渠道配置格式无效")
         secret_fields = {"wechat": ("webhook",), "smtp": ("password",),
                          "sms_webhook": ("url", "token")}[provider]
-        secret = {key: str(body.get(key, "")).strip() for key in secret_fields if str(body.get(key, "")).strip()}
+        if any(not isinstance(body.get(key, ""), str) for key in secret_fields):
+            return invalid("通知渠道密钥格式无效")
+        secret = {key: body[key].strip() for key in secret_fields if body.get(key, "").strip()}
+        enabled = body.get("enabled", False)
         if provider == "smtp":
             config = {key: config.get(key) for key in ("host", "port", "username", "from", "to", "ssl", "starttls", "subject") if key in config}
             recipients = config.get("to", [])
             if isinstance(recipients, str): config["to"] = [x.strip() for x in re.split(r"[,，;；]", recipients) if x.strip()]
         if provider == "sms_webhook":
+            config = {key: config[key] for key in ("recipients", "timeout_seconds") if key in config}
             recipients = config.get("recipients", [])
             if isinstance(recipients, str): config["recipients"] = [x.strip() for x in re.split(r"[,，;；]", recipients) if x.strip()]
         if provider == "wechat":
-            config = {"timeout_seconds": max(1, min(15, int(config.get("timeout_seconds", 5))))}
+            try:
+                config = {"timeout_seconds": max(1, min(15, int(config.get("timeout_seconds", 5))))}
+            except (TypeError, ValueError):
+                return invalid("企业微信超时时间格式无效")
+        if enabled and provider == "smtp":
+            if not all(config.get(field) for field in ("host", "from", "to")):
+                return invalid("启用邮件通知前请填写服务器、发件人和收件人")
+            try:
+                config["port"] = int(config.get("port", 465))
+            except (TypeError, ValueError):
+                return invalid("邮件服务器端口无效")
+            if not 1 <= config["port"] <= 65535:
+                return invalid("邮件服务器端口须在 1–65535 范围内")
+        if enabled and provider == "sms_webhook" and not config.get("recipients"):
+            return invalid("启用短信通知前请填写接收手机号")
         timestamp = now(); item_id = f"notify-{ws}-{provider}"
         with db.transaction(immediate=True) as conn:
             before = conn.execute("SELECT * FROM notification_channels WHERE workspace_id=? AND provider=?",
                                   (ws, provider)).fetchone()
-            ciphertext = (encrypt_secret(settings, secret) if secret else
-                          (before["secret_encrypted"] if before else ""))
+            ciphertext = before["secret_encrypted"] if before else ""
+            if secret:
+                if provider == "sms_webhook" and ciphertext:
+                    secret = {**decrypt_secret(settings, ciphertext), **secret}
+                ciphertext = encrypt_secret(settings, secret)
+            required_secret = {"wechat": "webhook", "sms_webhook": "url"}.get(provider)
+            if enabled and required_secret and required_secret not in (
+                secret or decrypt_secret(settings, ciphertext)
+            ):
+                return invalid("启用通知前请填写机器人 Webhook 或短信网关 URL")
             conn.execute("""INSERT INTO notification_channels(id,workspace_id,provider,name,enabled,config_json,
                          secret_encrypted,updated_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)
                          ON CONFLICT(workspace_id,provider) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,
@@ -1001,8 +1729,39 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
                   {"enabled": bool(before["enabled"]) if before else False},
                   {"enabled": bool(body.get("enabled")), "config": config,
                    "secret_updated": bool(secret)})
-        return ok({"provider": provider, "enabled": bool(body.get("enabled")),
-                   "has_secret": bool(ciphertext)})
+        return ok({"provider": provider, "enabled": enabled,
+                   "has_secret": bool(ciphertext), "updated_at": timestamp})
+
+    @app.post("/api/v1/notification-channels/<provider>/test")
+    @require_role("admin")
+    def notification_channel_test(provider):
+        if provider not in {"wechat", "smtp", "sms_webhook"}:
+            return invalid("不支持的通知渠道")
+        ws = workspace_id()
+        with db.transaction(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM notification_channels WHERE workspace_id=? AND provider=?",
+                               (ws, provider)).fetchone()
+            if not row or not row["enabled"]:
+                return invalid("请先保存并启用此通知渠道", 409)
+            target_id = row["id"]
+            recent = conn.execute(
+                """SELECT 1 FROM audit_logs WHERE action='test_send' AND target_type='notification_channel'
+                   AND target_id=? AND created_at>=? LIMIT 1""",
+                (target_id, (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()),
+            ).fetchone()
+            if recent:
+                return invalid("测试通知间隔为 30 秒，请稍后重试", 429)
+            audit(conn, g.identity.name, "test_send", "notification_channel", target_id, "手动测试通知")
+        try:
+            notifier = build_channel_notifier(row, settings, create_registry())
+            notice = notification_templates.payload("channel_test", {
+                "channel": row["name"], "time": notification_templates.readable_time(now()),
+            })
+            notifier.send(notification_templates.render_delivery(db, notice))
+        except Exception:
+            # Provider errors can contain credentials or private destination addresses.
+            return invalid("测试通知未确认成功，请检查渠道设置和服务器网络后重试", 502)
+        return ok({"provider": provider, "status": "accepted", "tested_at": now()})
 
     @app.get("/api/v1/ai/status")
     @require_role("viewer")
