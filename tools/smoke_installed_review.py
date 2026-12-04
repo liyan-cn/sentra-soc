@@ -26,8 +26,10 @@ def main():
     for variable in ("MONITOR_CONFIG", "MONITOR_DEVICES_CONFIG", "MONITOR_DB_PATH", "MONITOR_DATA_DIR"):
         os.environ.pop(variable, None)
     os.environ["MONITOR_ADMIN_TOKEN"] = token
-    migration_files=[p for p in resources.files('monitor.migrations').iterdir() if p.name.endswith('.sql')]
-    assert len(migration_files)==28
+    packaged_versions=sorted(int(p.name[:4]) for p in resources.files('monitor.migrations').iterdir()
+                             if p.name[:4].isdigit() and p.name.endswith('.sql'))
+    assert packaged_versions and packaged_versions[0] == 2
+    assert packaged_versions == list(range(2, packaged_versions[-1]+1))
     with tempfile.TemporaryDirectory(prefix='Monitor installed wheel ',dir=args.work_root) as directory, chdir(directory):
         os.environ["MONITOR_ROOT"] = directory
         os.environ["MONITOR_DATA_DIR"] = "data"
@@ -36,17 +38,20 @@ def main():
         assert RuleLoader(settings).load()
         db = create_storage(settings)
         db.initialize()
-        with db.connect() as c:assert c.execute('SELECT max(version) FROM schema_migrations').fetchone()[0]==29
+        with db.connect() as conn:
+            versions=[row[0] for row in conn.execute('SELECT version FROM schema_migrations ORDER BY version')]
+        assert versions == [1, *packaged_versions]
         client=create_app(settings,db).test_client();headers={'Authorization':f'Bearer {token}'}
         routes=['/health/live','/health/ready','/','/display','/dashboard.js','/display.js',
-                '/api/v1/soc/brain','/api/v1/display/overview','/api/v1/data/backup-status']
+                '/api/v1/soc/brain','/api/v1/display/overview','/api/v1/data/backup-status',
+                '/notification-templates.js','/api/v1/notification-templates']
         for route in routes:assert client.get(route,headers=headers).status_code==200,route
         assert client.get('/api/v1/soc/brain').status_code==401
         backup=create_backup(db)
         assert rehearse_restore(backup['path'])['live_database_modified'] is False
         checks=run_release_checks(settings,db,[],require_backup=True)
         assert all(check['ok'] for check in checks),checks
-        print(json.dumps({'wheel_import_verified':True,'migration_files':28,'schema':29,
+        print(json.dumps({'wheel_import_verified':True,'migration_files':len(packaged_versions),'schema':versions[-1],
                           'http_routes':len(routes),'authentication':'passed','isolated_restore':'passed',
                           'release_checks':'passed'},indent=2))
 

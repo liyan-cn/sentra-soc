@@ -185,10 +185,16 @@ class Database:
             exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
             ).fetchone() is not None
-        if not exists:
+            initialized = exists and conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE version=1"
+            ).fetchone() is not None
+        if not initialized:
             self._ensure_wal()
-            with self.connect() as conn:
-                conn.executescript(SCHEMA)
+            # Publish the base tables and their version together so another
+            # process cannot start migrations against a partial base schema.
+            with self.transaction(immediate=True, retries=8) as conn:
+                for statement in self._sql_statements(SCHEMA):
+                    conn.execute(statement)
                 conn.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, datetime('now'))")
             migrate = True
         if migrate:

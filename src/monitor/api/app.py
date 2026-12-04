@@ -134,9 +134,9 @@ def _source_summaries(conn, settings, cutoff: str) -> list[dict]:
 
     known_device_ids = {item["device_id"] for item in sources}
     discovered = [dict(row) for row in conn.execute(
-        """SELECT source_ip,name,status,parser,source,parsed_count,
-        parse_success_rate,field_completeness,last_seen_at
-        FROM discovered_devices WHERE status IN ('observing','active') AND """ + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY +
+        "SELECT source_ip,name,status,parser,source,parsed_count,"  # nosec B608 # Fixed discovery predicates.
+        "parse_success_rate,field_completeness,last_seen_at "
+        "FROM discovered_devices WHERE status IN ('observing','active') AND " + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY +
         " ORDER BY last_seen_at DESC"
     )]
     for device in discovered:
@@ -434,7 +434,7 @@ def create_app(settings=None, db=None) -> Flask:
             oldest_action = conn.execute(
                 "SELECT MIN(created_at) FROM action_outbox WHERE status IN ('pending','retry','running')"
             ).fetchone()[0]
-            heartbeats = conn.execute("SELECT service,status,updated_at FROM service_heartbeats WHERE " + ACTIVE_LOG_SERVICE).fetchall()
+            heartbeats = conn.execute("SELECT service,status,updated_at FROM service_heartbeats WHERE " + ACTIVE_LOG_SERVICE).fetchall()  # nosec B608 # Fixed service predicate.
             values = {
                 "monitor3_events_total": conn.execute("SELECT COUNT(*) FROM security_events").fetchone()[0],
                 "monitor3_blacklist_active": conn.execute("SELECT COUNT(*) FROM blacklist_entries WHERE desired_state IN ('pending_block','blocked')").fetchone()[0],
@@ -443,7 +443,7 @@ def create_app(settings=None, db=None) -> Flask:
                 "monitor3_actions_dead": conn.execute("SELECT COUNT(*) FROM action_outbox WHERE status='dead'").fetchone()[0],
                 "monitor3_parse_failures_total": conn.execute("SELECT COALESCE(SUM(count),0) FROM parse_failures").fetchone()[0],
                 "monitor3_hosts_offline": conn.execute(
-                    "SELECT COUNT(*) FROM hosts WHERE status='offline' AND " + MONITORED_HOST
+                    "SELECT COUNT(*) FROM hosts WHERE status='offline' AND " + MONITORED_HOST  # nosec B608 # Fixed asset predicate.
                 ).fetchone()[0],
                 "monitor3_vpn_active": conn.execute("SELECT COUNT(*) FROM vpn_sessions WHERE status='active'").fetchone()[0],
             }
@@ -488,7 +488,7 @@ def create_app(settings=None, db=None) -> Flask:
                                 WHERE d.event_id=e.id AND d.decision<>'IGNORE')""", (today,)
                 ).fetchone()[0],
                 "offline_hosts": conn.execute(
-                    "SELECT COUNT(*) FROM hosts WHERE status='offline' AND " + MONITORED_HOST
+                    "SELECT COUNT(*) FROM hosts WHERE status='offline' AND " + MONITORED_HOST  # nosec B608 # Fixed asset predicate.
                 ).fetchone()[0],
                 "active_vpn": conn.execute("SELECT COUNT(*) FROM vpn_sessions WHERE status='active'").fetchone()[0],
             }
@@ -507,7 +507,7 @@ def create_app(settings=None, db=None) -> Flask:
             return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "page is too large"},
                             "meta": {"request_id": g.request_id}}), 400
         with db.connect() as conn:
-            total = conn.execute(f"SELECT COUNT(*) FROM ({sql}) AS count_query", params).fetchone()[0]
+            total = conn.execute(f"SELECT COUNT(*) FROM ({sql}) AS count_query", params).fetchone()[0]  # nosec B608 # SQL is built by internal callers from fixed clauses; values are bound.
             fetched = conn.execute(sql + " LIMIT ? OFFSET ?", (*params, size + 1, offset)).fetchall()
         rows = [dict(row) for row in fetched[:size]]
         return ok(rows, page=page, page_size=size, total=total, has_more=len(fetched) > size)
@@ -1142,11 +1142,11 @@ def create_app(settings=None, db=None) -> Flask:
             )]
             services = [dict(row) for row in conn.execute(
                 """SELECT service,status,updated_at,details_json
-                FROM service_heartbeats WHERE """ + ACTIVE_LOG_SERVICE + " ORDER BY service"
+                FROM service_heartbeats WHERE """ + ACTIVE_LOG_SERVICE + " ORDER BY service"  # nosec B608 # Fixed service predicate.
             )]
             hosts = [dict(row) for row in conn.execute(
-                """SELECT ip,name,kind,site,status,consecutive_failures,last_checked_at,last_changed_at
-                FROM hosts WHERE """ + MONITORED_HOST + """
+                "SELECT ip,name,kind,site,status,consecutive_failures,last_checked_at,last_changed_at "  # nosec B608 # Fixed asset predicate.
+                "FROM hosts WHERE " + MONITORED_HOST + """
                 ORDER BY CASE status WHEN 'offline' THEN 0 WHEN 'degraded' THEN 1
                 WHEN 'online' THEN 2 ELSE 3 END,CASE kind WHEN 'site' THEN 0 ELSE 1 END,name,ip LIMIT 300"""
             )]
@@ -1154,7 +1154,7 @@ def create_app(settings=None, db=None) -> Flask:
             vpn_sessions = [dict(row) for row in conn.execute(
                 """SELECT username,client_ip,virtual_ip,login_at,last_seen_at,status,location,session_origin
                 FROM vpn_sessions WHERE status='active' AND COALESCE(last_seen_at,login_at)>=? AND """
-                + ACTIVE_VPN_SOURCE + " ORDER BY COALESCE(last_seen_at,login_at) DESC LIMIT 100",
+                + ACTIVE_VPN_SOURCE + " ORDER BY COALESCE(last_seen_at,login_at) DESC LIMIT 100",  # nosec B608 # Fixed VPN predicate; timestamp is bound.
                 (vpn_cutoff,)
             )]
             vpn_traffic = _vpn_traffic_only(conn, vpn_cutoff)
@@ -1227,19 +1227,19 @@ def create_app(settings=None, db=None) -> Flask:
                 "blocked": conn.execute("SELECT COUNT(*) FROM blacklist_entries WHERE desired_state IN ('pending_block','blocked')").fetchone()[0],
                 "reviews": conn.execute("SELECT COUNT(*) FROM review_cases WHERE status IN ('open','claimed')").fetchone()[0],
                 "assets_online": conn.execute(
-                    "SELECT COUNT(*) FROM hosts WHERE status='online' AND kind<>'site' AND " + MONITORED_HOST
+                    "SELECT COUNT(*) FROM hosts WHERE status='online' AND kind<>'site' AND " + MONITORED_HOST  # nosec B608 # Fixed asset predicate.
                 ).fetchone()[0],
                 "assets_total": conn.execute(
-                    "SELECT COUNT(*) FROM hosts WHERE kind<>'site' AND " + MONITORED_HOST
+                    "SELECT COUNT(*) FROM hosts WHERE kind<>'site' AND " + MONITORED_HOST  # nosec B608 # Fixed asset predicate.
                 ).fetchone()[0],
                 "vpn_online": conn.execute(
                     "SELECT COUNT(*) FROM vpn_sessions WHERE status='active' AND COALESCE(last_seen_at,login_at)>=? AND "
-                    + ACTIVE_VPN_SOURCE,
+                    + ACTIVE_VPN_SOURCE,  # nosec B608 # Fixed VPN predicate; timestamp is bound.
                     (vpn_cutoff,),
                 ).fetchone()[0],
                 "vpn_audited": conn.execute(
                     """SELECT COUNT(*) FROM vpn_sessions WHERE status='active'
-                    AND COALESCE(last_seen_at,login_at)>=? AND client_ip<>'' AND """ + ACTIVE_VPN_SOURCE,
+                    AND COALESCE(last_seen_at,login_at)>=? AND client_ip<>'' AND """ + ACTIVE_VPN_SOURCE,  # nosec B608 # Fixed VPN predicate; timestamp is bound.
                     (vpn_cutoff,),
                 ).fetchone()[0],
                 "vpn_traffic_only": len(_vpn_traffic_only(conn, vpn_cutoff)),
@@ -1271,7 +1271,7 @@ def create_app(settings=None, db=None) -> Flask:
                     AND COALESCE(json_extract(a.attributes_json,'$.monitor_enabled'),1)<>0
                 ) ORDER BY name""")]
             service_rows = [dict(x) for x in conn.execute(
-                "SELECT service,status,updated_at FROM service_heartbeats WHERE " + ACTIVE_LOG_SERVICE + " ORDER BY service")]
+                "SELECT service,status,updated_at FROM service_heartbeats WHERE " + ACTIVE_LOG_SERVICE + " ORDER BY service")]  # nosec B608 # Fixed service predicate.
         now = utc_now()
         healthy_services = 0
         for row in service_rows:
@@ -1505,7 +1505,7 @@ def create_app(settings=None, db=None) -> Flask:
             return jsonify({"error": {"code": "VALIDATION_ERROR",
                                       "message": "valid parser, reason and device name are required"}}), 400
         with db.transaction(immediate=True) as conn:
-            row = conn.execute("SELECT * FROM discovered_devices WHERE id=? AND " + VISIBLE_DISCOVERY, (device_id,)).fetchone()
+            row = conn.execute("SELECT * FROM discovered_devices WHERE id=? AND " + VISIBLE_DISCOVERY, (device_id,)).fetchone()  # nosec B608 # Fixed discovery predicate; device ID is bound.
             if not row:
                 return jsonify({"error": {"code": "NOT_FOUND", "message": "device not found"}}), 404
             if row["status"] in {"active", "ignored"}:
@@ -1537,7 +1537,7 @@ def create_app(settings=None, db=None) -> Flask:
             return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "reason is required"}}), 400
         cfg = settings.section("discovery")
         with db.transaction(immediate=True) as conn:
-            row = conn.execute("SELECT * FROM discovered_devices WHERE id=? AND " + VISIBLE_DISCOVERY, (device_id,)).fetchone()
+            row = conn.execute("SELECT * FROM discovered_devices WHERE id=? AND " + VISIBLE_DISCOVERY, (device_id,)).fetchone()  # nosec B608 # Fixed discovery predicate; device ID is bound.
             if not row:
                 return jsonify({"error": {"code": "NOT_FOUND", "message": "device not found"}}), 404
             if row["status"] != "observing":
@@ -1568,7 +1568,7 @@ def create_app(settings=None, db=None) -> Flask:
         if not reason:
             return jsonify({"error": {"code": "VALIDATION_ERROR", "message": "reason is required"}}), 400
         with db.transaction(immediate=True) as conn:
-            row = conn.execute("SELECT * FROM discovered_devices WHERE id=? AND " + VISIBLE_DISCOVERY, (device_id,)).fetchone()
+            row = conn.execute("SELECT * FROM discovered_devices WHERE id=? AND " + VISIBLE_DISCOVERY, (device_id,)).fetchone()  # nosec B608 # Fixed discovery predicate; device ID is bound.
             if not row:
                 return jsonify({"error": {"code": "NOT_FOUND", "message": "device not found"}}), 404
             if not (row["confirmed_at"] or row["promoted_at"]):
@@ -1674,7 +1674,7 @@ def create_app(settings=None, db=None) -> Flask:
         if trigger in {"asset_online", "asset_offline"}:
             with db.connect() as conn:
                 assets = [dict(row) for row in conn.execute(
-                    "SELECT ip,kind,site,name,last_checked_at FROM hosts WHERE " + MONITORED_HOST +
+                    "SELECT ip,kind,site,name,last_checked_at FROM hosts WHERE " + MONITORED_HOST +  # nosec B608 # Internal predicate and bound limit.
                     " ORDER BY last_checked_at DESC LIMIT ?", (limit,))]
             found = [asset for asset in assets if engine.match_asset(trigger, asset)]
             return ok({"analysis_only": True, "preview": "asset_inventory", "scanned": len(assets),

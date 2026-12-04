@@ -234,7 +234,7 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
         ws = workspace_id(); placeholders = ",".join("?" for _ in ids)
         with db.transaction(immediate=True) as conn:
             rows = conn.execute(
-                f"SELECT id,name,ip,asset_type,source FROM soc_assets WHERE workspace_id=? AND id IN ({placeholders})",
+                f"SELECT id,name,ip,asset_type,source FROM soc_assets WHERE workspace_id=? AND id IN ({placeholders})",  # nosec B608 # Only parameter markers are generated; IDs and workspace are bound.
                 (ws, *ids),
             ).fetchall()
             if len(rows) != len(ids):
@@ -244,7 +244,7 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
                   [dict(row) for row in rows], {"deleted_count": len(rows), "ids": ids})
             conn.executemany("DELETE FROM runtime_settings WHERE name=?",
                              ((WEB_RECORD_PREFIX + item_id,) for item_id in ids))
-            conn.execute(f"DELETE FROM soc_assets WHERE workspace_id=? AND id IN ({placeholders})", (ws, *ids))
+            conn.execute(f"DELETE FROM soc_assets WHERE workspace_id=? AND id IN ({placeholders})", (ws, *ids))  # nosec B608 # Only parameter markers are generated; IDs and workspace are bound.
         return ok({"deleted": len(ids), "ids": ids})
 
     @app.get("/api/v1/assets/offline-reminder-defaults")
@@ -1323,7 +1323,7 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
         return [dict(row) for row in conn.execute(
             """SELECT id,source_ip,name,source,parser,log_glob,last_seen_at,status
                FROM discovered_devices WHERE parser IS NOT NULL AND """
-            + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY)]
+            + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY)]  # nosec B608 # Fixed discovery predicates.
 
     def available_source_path(conn, current, overrides, device, *, importing=False):
         key = device["id"]
@@ -1456,7 +1456,7 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
             overrides = input_settings(conn)
             if device_id.startswith("discovery:"):
                 row = conn.execute("SELECT source_ip FROM discovered_devices WHERE id=? AND "
-                                   + CONFIGURED_DISCOVERY, (device_id.split(":", 1)[1],)).fetchone()
+                                   + CONFIGURED_DISCOVERY, (device_id.split(":", 1)[1],)).fetchone()  # nosec B608 # Fixed discovery predicate; device ID is bound.
                 if not row:
                     return invalid("采集设备不存在", 404)
                 exclude_auto_discovery(overrides, row["source_ip"])

@@ -146,7 +146,7 @@ def collect_once(settings, db, rules, playbooks, playbook_version, geo, intel, l
     with db.connect() as conn:
         devices = [dict(row) for row in conn.execute(
             "SELECT * FROM discovered_devices WHERE status IN ('observing','active') AND parser IS NOT NULL AND "
-            + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY)]
+            + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY)]  # nosec B608 # Fixed discovery predicates.
     for device in devices:
         try:
             device_id = "auto-" + device["source_ip"].replace(".", "-")
