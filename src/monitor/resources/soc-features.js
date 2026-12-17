@@ -12,12 +12,17 @@ socNav.insertAdjacentHTML('beforeend',`<div class="soc-nav-group">SECURITY OPERA
   <button class="nav-item" data-view="logInputs"><i>⌁</i><span class="nav-label">采集设置</span></button>
   <button class="nav-item" data-view="notifications"><i>♧</i><span class="nav-label">通知设置</span></button>`);
 document.querySelector('main').insertAdjacentHTML('beforeend',`
-<section id="workspace" class="view"><div id="workspaceSummary" class="soc-grid"></div><article class="panel"><div class="panel-head"><h2>工作空间与集中运营</h2><span>单项目 · 集中运营 · 跨账号委托</span></div><div class="table-wrap"><table><thead><tr><th>名称</th><th>模式</th><th>Region</th><th>状态</th><th>说明</th></tr></thead><tbody id="workspaceRows"></tbody></table></div></article></section>
+<section id="workspace" class="view"><div class="soc-note" id="workspaceInfo" role="status">正在读取工作空间…</div><div id="workspaceSummary" class="soc-grid"></div><article class="panel"><div class="panel-head"><h2>工作空间与集中运营</h2><span>单项目 · 集中运营 · 跨账号委托</span></div><div class="table-wrap"><table><thead><tr><th>名称</th><th>模式</th><th>区域</th><th>状态</th><th>说明</th></tr></thead><tbody id="workspaceRows"></tbody></table></div></article></section>
 <section id="assets" class="view"><div class="soc-note">统一盘点物理机、虚拟机、网络与安全设备、应用和机房出口；支持资源标签、连通性校验和持续存活监控。</div><div class="soc-toolbar"><button id="newAsset">手动添加资源</button><button id="filterVmwareAssets" class="secondary">筛选虚拟机</button><button id="discoverAssets">网段自动探测</button><button id="importAssets" class="secondary">模板导入</button><button id="downloadAssetTemplate" class="secondary">下载模板</button><input id="assetImportFile" type="file" accept=".csv,text/csv" hidden><span class="spacer"></span><span class="soc-muted">Ping、SSH 22、RDP 3389 可组合探测</span></div><article class="panel"><div class="panel-head"><h2>资产清单</h2><span>按工作空间隔离 · 可编辑资源标签</span></div><div class="asset-bulk-toolbar"><span>已选择 <b id="assetSelectedCount">0</b> 项</span><button id="deleteSelectedAssets" class="danger" disabled>批量删除</button><span class="soc-muted">仅处理当前页所选资产</span></div><div class="table-wrap"><table><thead><tr><th><input id="assetSelectPage" type="checkbox" aria-label="选择当前页所有资产"></th><th>资产</th><th>类型</th><th>IP</th><th>MAC / 宿主机</th><th>机房</th><th>标签</th><th>重要性</th><th>状态</th><th>来源</th><th>操作</th></tr></thead><tbody id="assetRows"></tbody></table></div></article></section>
-<section id="prevention" class="view"><div class="soc-split"><article class="panel"><div class="panel-head"><h2>漏洞管理</h2><span>修复闭环</span></div><div class="table-wrap"><table><thead><tr><th>漏洞</th><th>资产</th><th>等级</th><th>状态</th></tr></thead><tbody id="vulnRows"></tbody></table></div></article><article class="panel"><div class="panel-head"><h2>基线检查</h2><span>等保 · ISO · PCI</span></div><div class="table-wrap"><table><thead><tr><th>检查项</th><th>标准</th><th>等级</th><th>结果</th></tr></thead><tbody id="baselineRows"></tbody></table></div></article></div></section>
+<section id="prevention" class="view"><div class="soc-note">此处汇总已录入的漏洞和基线检查结果。设备在线、攻击告警不会自动生成漏洞或合规结论。</div><div class="soc-split"><article class="panel"><div class="panel-head"><h2>漏洞管理</h2><button data-finding="vulnerabilities">录入漏洞</button></div><div class="table-wrap"><table><thead><tr><th>漏洞</th><th>资产</th><th>等级</th><th>状态</th></tr></thead><tbody id="vulnRows"></tbody></table></div></article><article class="panel"><div class="panel-head"><h2>基线检查</h2><button data-finding="baselines">录入基线结果</button></div><div class="table-wrap"><table><thead><tr><th>检查项</th><th>标准</th><th>等级</th><th>结果</th></tr></thead><tbody id="baselineRows"></tbody></table></div></article></div></section>
 <section id="alerts" class="view"><div class="soc-note">告警管理是从安全事件中产生的可处置告警层，用于跟踪状态、MITRE 映射、抑制和关闭；研判中心则只显示策略升级为需人工确认的聚合案例。</div><div class="review-toolbar"><div><button class="secondary" data-alert-batch-status="investigating">批量转研判中</button><button data-alert-batch-status="closed">批量关闭</button><button class="danger" data-alert-batch-status="suppressed">批量抑制</button></div><span>已选择 <b id="alertSelectedCount">0</b> 项</span></div><article class="panel"><div class="panel-head"><h2>原始告警与精准告警</h2><span>多源汇聚 · MITRE ATT&CK</span></div><div class="table-wrap"><table><thead><tr><th class="select-cell"><input id="alertSelectAll" type="checkbox" aria-label="全选告警"></th><th>时间</th><th>告警</th><th>源 IP</th><th>源地区</th><th>目的 IP</th><th>数据源</th><th>等级</th><th>MITRE 技术</th><th>状态</th><th>操作</th></tr></thead><tbody id="alertRows"></tbody></table></div></article></section>
-<section id="threats" class="view"><div class="soc-note">威胁管理维护“如何发现攻击”的检测模型，不是实时攻击列表。启用/停用只影响后续检测；新模型建议先到自动化剧本页面回放验证。</div><article class="panel"><div class="panel-head"><h2>威胁检测模型</h2><span>MITRE ATT&CK 映射 · 可启停</span></div><div class="table-wrap"><table><thead><tr><th>模型</th><th>战术</th><th>技术</th><th>等级</th><th>状态</th><th>操作</th></tr></thead><tbody id="threatRows"></tbody></table></div></article></section>
-<section id="reports" class="view"><div class="soc-note">点击生成后会立即显示进度；报告基于当前周期告警快照生成，并完整记录模板、时间范围和操作人。</div><div class="soc-toolbar"><button data-report="daily">生成日报</button><button data-report="weekly">生成周报</button><button data-report="monthly">生成月报</button><button id="newReportTemplate" class="secondary">自定义模板</button><select id="reportTemplateSelect" class="secondary"><option value="">使用周期默认模板</option></select><span id="reportProgress" class="soc-muted">等待生成</span><span class="spacer"></span><span class="soc-muted">内置日报、周报、月报模板；报告保留生成时快照</span></div><article class="panel"><div class="panel-head"><h2>安全运营报告</h2><span>日报 · 周报 · 月报 · 可自定义</span></div><div class="table-wrap"><table><thead><tr><th>生成时间</th><th>报告</th><th>周期</th><th>摘要</th><th>生成人</th></tr></thead><tbody id="reportRows"></tbody></table></div></article></section>
+<section id="threats" class="view"><div class="soc-note">威胁管理维护“如何发现攻击”的检测模型，不是实时攻击列表。启用/停用只影响后续检测；新模型建议先到自动化剧本页面回放验证。</div><article class="panel"><div class="panel-head"><h2>威胁检测模型</h2><span>MITRE ATT&CK 映射 · 可启停</span></div><div class="table-wrap"><table><thead><tr><th>模型</th><th>战术</th><th>技术</th><th>等级</th><th>状态</th><th>操作</th></tr></thead><tbody id="threatRows"></tbody></table></div></article><article class="panel correlation-preview">
+  <div class="panel-head"><h2>关联检测预览</h2><button id="runThreatCorrelations" type="button" class="secondary">分析近 1 小时</button></div>
+  <p class="soc-note">按 10 分钟分组，查看同一来源触达多个目标、多个数据源报告同一来源和目标的线索。</p>
+  <p id="threatCorrelationStatus" class="soc-muted" role="status"></p>
+  <div class="table-wrap"><table><thead><tr><th>线索</th><th>时间段起点</th><th>源 IP</th><th>目的 IP</th><th>告警数</th><th>命中依据</th></tr></thead><tbody id="threatCorrelationRows"></tbody></table></div>
+</article></section>
+<section id="reports" class="view"><div class="soc-note">点击生成后会立即显示进度；报告基于当前周期告警快照生成，并完整记录模板、时间范围和操作人。</div><div class="soc-toolbar"><button data-report="daily">生成日报</button><button data-report="weekly">生成周报</button><button data-report="monthly">生成月报</button><button id="newReportTemplate" class="secondary">自定义模板</button><select id="reportTemplateSelect" class="secondary"><option value="">使用周期默认模板</option></select><span id="reportProgress" class="soc-muted">等待生成</span><span class="spacer"></span><span class="soc-muted">内置日报、周报、月报模板；报告保留生成时快照</span></div><article class="panel"><div class="panel-head"><h2>安全运营报告</h2><span>日报 · 周报 · 月报 · 可自定义</span></div><div class="table-wrap"><table><thead><tr><th>生成时间</th><th>报告</th><th>周期</th><th>摘要</th><th>生成人</th><th>操作</th></tr></thead><tbody id="reportRows"></tbody></table></div></article></section>
 <section id="analysis" class="view"><div class="soc-split"><article class="panel"><div class="panel-head"><h2>GPT 安全趋势研判</h2><span id="aiState">正在检查</span></div><div class="soc-note">默认仅向模型发送事件数、来源数、等级分布和威胁 TOP10，不发送原始日志、账号、资产详情或密钥。</div><div class="soc-toolbar" style="padding:12px"><button id="runAi">分析近 24 小时</button></div><div id="aiResult" class="ai-result">配置接口后可生成态势摘要、攻击链推断、处置优先级和人工核实事项。</div></article><article class="panel"><div class="panel-head"><h2>历史分析</h2><span>全程审计</span></div><div class="table-wrap"><table><thead><tr><th>时间</th><th>类型</th><th>模型</th><th>状态</th></tr></thead><tbody id="aiRows"></tbody></table></div></article></div></section>
 <section id="dataops" class="view"><div class="soc-grid" id="retentionCards"></div><div class="soc-split"><article class="panel"><div class="panel-head"><h2>安全数据导出</h2><span>CSV · 操作审计</span></div><div style="padding:18px"><p class="soc-muted">导出当前工作空间最近 10,000 条告警。导出行为写入审计日志。</p><button id="exportAlerts">导出告警 CSV</button></div></article><article class="panel"><div class="panel-head"><h2>通知渠道</h2><span>企微 · 邮件 · 短信网关</span></div><div style="padding:18px"><p class="soc-muted">密钥加密保存，修改后下一条通知立即生效，无需重启服务。</p><button id="configureNotifications">配置通知</button><div id="notificationSummary" class="soc-muted channel-summary">尚未加载</div></div></article></div></section>
 <dialog id="assetDialog" class="soc-dialog"><form id="assetForm" method="dialog"><div class="dialog-head"><h2>添加监控资源</h2><button type="button" data-asset-close>×</button></div><div class="soc-form-grid"><label>资源名称<input id="assetName" required maxlength="120"></label><label>IP 地址<input id="assetIp" required placeholder="192.168.10.10"></label><label>资源类型<select id="assetType"><option value="virtual">虚拟机</option><option value="physical">物理机</option><option value="network">网络设备</option><option value="site">机房公网出口</option><option value="application">应用</option><option value="server">待确认服务器</option></select></label><label>所属机房<input id="assetSite" maxlength="120"></label><label>MAC 地址<input id="assetMac" maxlength="20" placeholder="02:00:00:00:00:01"></label><label>归属物理机 IP<input id="assetPhysicalHostIp" placeholder="虚拟机可填写，如 10.40.21.19"></label><label class="wide">资源标签<input id="assetTags" placeholder="业务系统, 数据库, 核心"></label><label>重要性<select id="assetCriticality"><option value="medium">中</option><option value="high">高</option><option value="critical">严重</option><option value="low">低</option></select></label><label class="check"><input id="assetMonitor" type="checkbox">启用持续存活监控</label><fieldset id="assetProbeFields" class="wide hidden"><legend>探测方式（任一成功即在线）</legend><label class="check"><input id="assetProbeIcmp" type="checkbox" checked>Ping / ICMP</label><label class="check"><input id="assetProbeTcp" type="checkbox">TCP / Telnet 端口</label><label>TCP 端口<input id="assetTcpPorts" placeholder="例如 22,3389,443"></label><button id="testAssetProbe" type="button" class="secondary">校验连通性</button><span id="assetProbeResult" class="soc-muted">启用监控前必须校验成功</span></fieldset></div><div class="dialog-actions"><button type="submit">保存资源</button><button type="button" class="secondary" data-asset-close>取消</button></div></form></dialog>
@@ -51,6 +56,7 @@ document.querySelector('main').insertAdjacentHTML('beforeend', `
       <button type="button" id="exportLogSources" class="secondary">导出采集配置</button>
       <button type="button" id="importLogSources" class="secondary">导入采集配置</button>
     </div>
+    <div id="sourceDrafts"></div>
     <div id="deviceLogInputs"></div>
   </article>
   <article class="panel">
@@ -77,7 +83,7 @@ document.querySelector('main').insertAdjacentHTML('beforeend', `
       </div>
     </div>
     <p id="logSourceError" role="status"></p>
-    <div class="dialog-actions"><button type="submit">新增并采集</button><button type="button" class="secondary" data-close-dialog="logSourceDialog">取消</button></div>
+    <div class="dialog-actions"><button type="submit" class="secondary" value="draft">暂存配置</button><button type="submit" value="activate">新增并采集</button><button type="button" class="secondary" data-close-dialog="logSourceDialog">取消</button></div>
   </form>
 </dialog>
 <dialog id="logImportDialog" class="soc-dialog" aria-labelledby="logImportTitle">
@@ -125,11 +131,12 @@ function renderLogDevice(device) {
     <form data-log-device="${esc(device.id)}" class="log-device soc-form-grid">
       <header class="log-device-header">
         <h3>${esc(device.name)}</h3>
-        <p class="soc-muted">${esc(device.parser)} · ${applied}${device.worker_seen_at ? ' · ' + fmt(device.worker_seen_at) : ''}</p>
+        <p class="soc-muted">${esc(parserTitle(device.parser))} · ${applied}${device.worker_seen_at ? ' · ' + fmt(device.worker_seen_at) : ''}</p>
       </header>
       <div class="log-device-body">
         <div class="log-device-fields">
-          <label>设备显示名称<input name="name" value="${esc(device.name)}" maxlength="80" ${readOnly}></label>
+          <label>设备显示名称<input name="name" value="${esc(device.name)}" maxlength="80" ${discovered ? "required" : ""}></label>
+          ${!device.vpn ? `<label>日志解析规则<select name="parser">${device.parser_options.map(key => `<option value="${esc(key)}" ${key === device.parser ? "selected" : ""}>${esc(parserTitle(key))}</option>`).join("")}</select></label>` : ""}
           <label>${device.vpn ? '活动日志目录' : '安全日志目录'}
             <input name="log_directory" value="${esc(device.directory)}" maxlength="500" placeholder="留空恢复服务器默认目录" ${readOnly}>
           </label>
@@ -142,11 +149,11 @@ function renderLogDevice(device) {
             <input name="audit_mask" value="${esc(device.audit_mask)}" placeholder="留空恢复默认" maxlength="128">
           </label>` : ''}
         </div>
-        <p class="soc-muted">${discovered ? '目录由 Syslog 接收器按来源 IP 分配' : '允许目录：' + esc(device.allowed_roots.join('、') || '由服务器配置')}</p>
+        <p class="soc-muted">${discovered ? '可修改设备名和解析规则。目录和文件名由 Syslog 接收器按来源 IP 分配。' : '允许目录：' + esc(device.allowed_roots.join('、') || '由服务器配置')}</p>
       </div>
       <div class="log-device-actions">
         <div class="log-action-buttons">
-          ${discovered ? '' : '<button type="submit">保存日志规则</button>'}
+          <button type="submit">保存日志规则</button>
           <button type="button" class="danger" data-remove-log-source>移除采集源</button>
         </div>
         <p class="soc-muted" data-log-feedback role="status"></p>
@@ -172,7 +179,13 @@ async function loadLogInputs() {
   });
   try {
     const data = await api('/api/v1/log-inputs');
+    fleetState.parserLabels = data.parser_labels || fleetState.parserLabels;
     logRegistrationRoots = data.registration_roots || [];
+    sourceDrafts=data.drafts||[];
+    $('#sourceDrafts').innerHTML=sourceDrafts.map(d=>`<div class="soc-toolbar"><b>${esc(d.name)}</b>
+      <span class="soc-muted">已暂存 · 未采集　${esc(d.log_directory)}　${esc(parserTitle(d.parser))}</span>
+      <button type="button" class="secondary" data-resume="${esc(d.id)}">继续配置</button>
+      <button type="button" class="danger" data-drop-draft="${esc(d.id)}">删除草稿</button></div>`).join('');
     $('#logSourceTools').classList.remove('hidden');
     const windowLabels = {5:'5 分钟 · 灵敏', 10:'10 分钟 · 推荐', 15:'15 分钟 · 宽容'};
     const windowSelect = vpnWindowForm.elements.minutes;
@@ -202,7 +215,8 @@ vpnWindowForm.addEventListener('submit', async event => {
   } catch (error) { logInputsStatus.textContent = error.message; }
   finally { event.submitter.disabled = false; }
 });
-deviceLogInputs.addEventListener('submit', async event => {
+for(const logContainer of [deviceLogInputs,$('#accessContent')]){
+logContainer.addEventListener('submit', async event => {
   const form = event.target.closest('[data-log-device]');
   if (!form) return;
   event.preventDefault();
@@ -212,12 +226,22 @@ deviceLogInputs.addEventListener('submit', async event => {
     await api('/api/v1/log-inputs/devices/' + encodeURIComponent(form.dataset.logDevice), {
       method:'PUT', body:JSON.stringify(Object.fromEntries(new FormData(form)))
     });
+    if (form.elements.parser) {
+      form.querySelector('h3').textContent = form.elements.namedItem('name').value.trim();
+      const info = form.querySelector('header p');
+      info.textContent = parserTitle(form.elements.parser.value) + info.textContent.slice(info.textContent.indexOf(' ·'));
+    }
     feedback.textContent = '已保存。等待采集器应用后，可刷新本页检查。';
+    if(logContainer.id==='accessContent'){
+      $('#accessDialog').close();
+      show('采集配置已保存，等待采集器应用');
+      await loadDiscovery();
+    }
   } catch (error) { feedback.textContent = error.message; }
   finally { event.submitter.disabled = false; }
 });
 
-deviceLogInputs.addEventListener('click', async event => {
+logContainer.addEventListener('click', async event => {
   const button = event.target.closest('[data-remove-log-source]');
   if (!button) return;
   const form = button.closest('[data-log-device]');
@@ -225,6 +249,12 @@ deviceLogInputs.addEventListener('click', async event => {
   button.disabled = true;
   try {
     await api('/api/v1/log-inputs/devices/' + encodeURIComponent(form.dataset.logDevice), {method:'DELETE'});
+    if(logContainer.id==='accessContent'){
+      $('#accessDialog').close();
+      show('已移除采集配置，历史日志已保留');
+      await loadDiscovery();
+      return;
+    }
     await loadLogInputs();
     logInputsStatus.textContent = '采集源已移除。采集器将在下一轮停止读取，历史日志已保留。';
   } catch (error) {
@@ -234,6 +264,7 @@ deviceLogInputs.addEventListener('click', async event => {
   }
 });
 
+}
 const logSourceForm = $('#logSourceForm');
 function updateNewVpnFields() {
   const vpn = logSourceForm.elements.parser.value === 'huawei_vpn';
@@ -244,29 +275,55 @@ function updateNewVpnFields() {
   }
 }
 logSourceForm.elements.parser.addEventListener('change', updateNewVpnFields);
-$('#newLogSource').addEventListener('click', async () => {
+let sourceDrafts=[];
+$('#newLogSource').addEventListener('click',()=>editSourceDraft(null));
+$('#sourceDrafts').addEventListener('click',async e=>{
+  const {resume,dropDraft}=e.target.dataset;
+  if(resume)return editSourceDraft(sourceDrafts.find(d=>d.id===resume));
+  if(!dropDraft||!confirm('删除这条未启用的采集草稿？'))return;
+  try{
+    await api('/api/v1/log-inputs/drafts/'+encodeURIComponent(dropDraft),{method:'DELETE'});
+    await loadLogInputs();
+  }catch(err){show(err.message,true)}
+});
+async function editSourceDraft(draft){
   try {
     const parsers = await api('/api/v1/device-parsers');
     logSourceForm.reset();
     logSourceForm.elements.parser.replaceChildren(new Option('请选择采集类型', ''),
       ...parsers.map(row => new Option(row.label, row.parser)), new Option('华为 SSL VPN', 'huawei_vpn'));
+    logSourceForm.dataset.draftId=draft?.id||'';
+    $('#logSourceTitle').textContent=draft?'继续配置采集源':'新增采集源';
+    for(const [key,value] of Object.entries(draft||{})){
+      const input=logSourceForm.elements.namedItem(key);
+      if(input)input.value=value;
+    }
     updateNewVpnFields();
-    $('#logSourceError').textContent = '';
+    $('#logSourceError').textContent = '目录未建好时可暂存。启用前会重新核对目录和文件规则。';
     $('#logSourceRoots').textContent = '允许目录：' + (logRegistrationRoots.join('、') || '请先配置服务器日志根目录');
     $('#logSourceDialog').showModal();
   } catch (error) { logInputsStatus.textContent = error.message; }
-});
+}
 
 logSourceForm.addEventListener('submit', async event => {
   event.preventDefault();
-  event.submitter.disabled = true;
+  const draft=event.submitter?.value!=='activate';
+  const buttons=logSourceForm.querySelectorAll('button[type=submit]');
+  buttons.forEach(b=>b.disabled=true);
   try {
-    await api('/api/v1/log-inputs/devices', {method:'POST',body:JSON.stringify(Object.fromEntries(new FormData(logSourceForm)))});
+    const body=Object.fromEntries(new FormData(logSourceForm));
+    if(logSourceForm.dataset.draftId)body.draft_id=logSourceForm.dataset.draftId;
+    await api('/api/v1/log-inputs/'+(draft?'drafts':'devices'), {method:'POST',body:JSON.stringify(body)});
     $('#logSourceDialog').close();
+    if(state.view==='discovery'){
+      show(draft?'已暂存，可在采集设置中继续配置':'采集源已新增，等待下一轮采集');
+      await loadDiscovery();
+      return;
+    }
     await loadLogInputs();
-    logInputsStatus.textContent = '采集源已新增，采集器将在下一轮读取。';
+    logInputsStatus.textContent = draft?'已暂存，目录就绪后点击“继续配置”。':'采集源已新增，采集器将在下一轮读取。';
   } catch (error) { $('#logSourceError').textContent = error.message; }
-  finally { event.submitter.disabled = false; }
+  finally { buttons.forEach(b=>b.disabled=false); }
 });
 
 $('#exportLogSources').addEventListener('click', async () => {
@@ -315,7 +372,16 @@ $('#filterVmwareAssets').addEventListener('click', () => {
 
 const preventionFilters=[{name:'q',label:'关键字',placeholder:'漏洞 / 基线 / 资产 IP'},{name:'ip',label:'资产 IP'},{name:'severity',label:'等级',type:'select',options:[['critical','critical'],['high','high'],['medium','medium'],['low','low']]},{name:'status',label:'状态'},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
 const socAlertFilters=[{name:'q',label:'关键字',placeholder:'告警 / IP / 数据源'},{name:'src_ip',label:'源 IP'},{name:'dst_ip',label:'目的 IP'},{name:'source',label:'数据源'},{name:'severity',label:'等级',type:'select',options:[['critical','critical'],['high','high'],['medium','medium'],['low','low']]},{name:'status',label:'状态'},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
-async function loadWorkspace(){ensureListControls('workspaces','#workspaceRows',[{name:'q',label:'名称'},{name:'mode',label:'模式'},{name:'status',label:'状态'}]);const [rows,sum]=await Promise.all([listApi('workspaces','/api/v1/workspaces'),api('/api/v1/workspaces/default/summary')]);const labels={assets:'资产',assets_online:'在线资产',open_alerts:'待处置告警',critical_alerts:'严重告警',open_vulnerabilities:'未修复漏洞',failed_baselines:'基线不合规',enabled_models:'启用模型',reports:'运营报告'};$('#workspaceSummary').innerHTML=Object.entries(labels).map(([k,v])=>`<div class="soc-card"><span>${v}</span><strong>${esc(sum[k]||0)}</strong></div>`).join('');$('#workspaceRows').innerHTML=rows.map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(x.mode)}</td><td>${esc(x.region||'--')}</td><td>${badge(x.status)}</td><td>${esc(x.description)}</td></tr>`).join('')||socEmpty(5)}
+async function loadWorkspace(){ensureListControls('workspaces','#workspaceRows',[{name:'q',label:'名称'},{name:'mode',label:'模式'},{name:'status',label:'状态'}]);const id=wsHeader()['X-Workspace-ID'];
+ const [list,summary]=await Promise.allSettled([
+   listApi('workspaces','/api/v1/workspaces'),
+   api('/api/v1/workspaces/'+encodeURIComponent(id)+'/summary')
+ ]);
+ const rows=list.value||[],sum=summary.value||{};
+ const active=rows.find(x=>x.id===id);
+ $('#workspaceInfo').textContent='当前工作空间 · '+(active?.name||id)+' · '+id+
+   (summary.status==='rejected'?' · 汇总读取失败，请检查工作空间和访问权限':' · 下方统计仅包含当前工作空间');
+ const labels={assets:'资产',assets_online:'在线资产',open_alerts:'待处置告警',critical_alerts:'严重告警',open_vulnerabilities:'未修复漏洞',failed_baselines:'基线不合规',enabled_models:'启用模型',reports:'运营报告'};$('#workspaceSummary').innerHTML=Object.entries(labels).map(([k,v])=>`<div class="soc-card"><span>${v}</span><strong>${esc(sum[k]??'—')}</strong></div>`).join('');$('#workspaceRows').innerHTML=rows.map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(({single:'单项目',central:'集中运营'})[x.mode]||x.mode)}</td><td>${esc(x.region||'--')}</td><td>${badge(x.status)}</td><td>${esc(x.description||'—')}</td></tr>`).join('')||socEmpty(5,list.status==='rejected'?'读取工作空间失败，请检查访问权限':'没有匹配的工作空间，请重置筛选')}
 let assetCache=[];
 $('#newAsset').insertAdjacentHTML('afterend',
   '<button id="openReminderDefaults" class="secondary">统一离线提醒</button>');
@@ -429,11 +495,16 @@ document.querySelector('main').insertAdjacentHTML('beforeend', `
   <form id="vmwareRecoveryForm">
     <div class="dialog-head"><h2>VMware 自动恢复</h2><button type="button" data-close-dialog="vmwareRecoveryDialog" aria-label="关闭">×</button></div>
     <p id="vmwareRecoveryAsset" class="soc-note"></p>
-    <p>达到 Monitor 3.0 的持续离线提醒条件，且最新探测仍离线时，尝试软重启；虚拟机已关机时尝试启动。同一次离线只执行一次。</p>
+    <p>达到提醒条件且仍离线时，已关机的虚拟机尝试启动，运行中的虚拟机先尝试软重启。每次离线只触发一轮自动恢复。</p>
     <p id="vmwareRecoveryTrigger" class="soc-note"></p>
+    <div class="winrm-setup" id="vmwareFallbackPanel" hidden>
+      <strong id="vmwareFallbackState"></strong>
+      <p>软重启失败或超时后，等待至少 3 分钟。15 分钟内连续两轮探测失败，复测仍离线，且宿主机确认原虚拟机仍在运行、上次命令已结束，才强制重置一次。任一探测成功即取消。强制重置可能丢失未保存的数据。</p>
+      <button type="button" id="vmwareFallbackToggle" class="secondary" disabled></button>
+    </div>
     <p id="vmwareRecoveryResult" class="soc-muted"></p>
     <p id="vmwareRecoveryStatus" role="status" class="soc-muted"></p>
-    <div class="dialog-actions"><button type="button" class="secondary" id="openVmwareConfig">配置宿主机</button><button type="button" class="secondary" data-close-dialog="vmwareRecoveryDialog">关闭</button><button type="submit" disabled>启用自动恢复</button></div>
+    <div class="dialog-actions"><button type="button" class="secondary" id="openVmwareConfig">配置宿主机</button><button type="button" class="secondary" id="manualVmwareRestart" disabled>手动重启</button><button type="button" class="danger" id="hardVmwareReset" disabled>强制重置</button><button type="button" class="secondary" data-close-dialog="vmwareRecoveryDialog">关闭</button><button type="submit" disabled>启用自动恢复</button></div>
   </form>
 </dialog>
 <dialog id="vmwareConfigDialog" class="soc-dialog">
@@ -443,7 +514,9 @@ document.querySelector('main').insertAdjacentHTML('beforeend', `
     <details id="winrmSetup" class="winrm-setup">
       <summary>WinRM HTTPS 配置命令</summary>
       <p>在 Windows 宿主机上用管理员 PowerShell 执行。完成后，将输出的完整 PEM 粘贴到下方证书框。</p>
-      <label>Monitor 服务器的来源 IP<input id="winrmMonitorAddress" inputmode="decimal" placeholder="填写 Monitor 服务器内网 IP" autocomplete="off"></label>
+      <label>云枢安全运营平台 服务器的来源 IP<input id="winrmMonitorAddress" inputmode="decimal" placeholder="填写 云枢安全运营平台 服务器内网 IP" autocomplete="off"></label>
+      <label class="winrm-compatibility-option"><input type="checkbox" id="winrmBuiltinAdminCompatibility" aria-describedby="winrmBuiltinAdminHelp">内置管理员 WinRM 授权兼容（可选）</label>
+      <p id="winrmBuiltinAdminHelp">仅当 WinRM 事件 192 报错误 5、且本机安全策略允许时勾选。先填写下方 Windows 账号。生成的命令会验证该账号是宿主机内置管理员（RID 500），并将其切换到完整令牌模式。</p>
       <textarea id="winrmSetupCommand" rows="7" readonly aria-label="WinRM HTTPS PowerShell 命令"></textarea>
       <button id="copyWinrmSetup" type="button" class="secondary" disabled>复制 PowerShell 命令</button>
       <span id="winrmSetupStatus" class="soc-muted" role="status"></span>
@@ -456,7 +529,7 @@ document.querySelector('main').insertAdjacentHTML('beforeend', `
     </div>
     <p class="soc-muted">使用资产中填写的归属物理机 IP，通过 WinRM HTTPS 连接。证书须与该 IP 匹配。Windows 端使用 VMware Workstation 的默认安装路径。</p>
     <p id="vmwareConfigStatus" class="soc-muted" role="status"></p>
-    <div class="dialog-actions"><button type="button" class="secondary" data-close-dialog="vmwareConfigDialog">关闭</button><button type="submit" disabled>保存宿主机配置</button></div>
+    <div class="dialog-actions"><button type="button" class="secondary" data-close-dialog="vmwareConfigDialog">关闭</button><button type="button" class="secondary" id="discardVmwareConfigDraft" disabled>清除暂存</button><button type="button" class="secondary" id="saveVmwareConfigDraft" disabled>暂存</button><button type="button" class="secondary" id="testVmwareConfig" disabled>测试已保存配置</button><button type="submit" disabled>保存宿主机配置</button></div>
   </form>
 </dialog>`);
 
@@ -467,7 +540,39 @@ const vmwareConfigDialog = $('#vmwareConfigDialog');
 const vmwareConfigForm = $('#vmwareConfigForm');
 const vmwareConfigSave = vmwareConfigForm.querySelector('[type=submit]');
 const openVmwareConfig = $('#openVmwareConfig');
+const saveVmwareConfigDraft = $('#saveVmwareConfigDraft');
+const discardVmwareConfigDraft = $('#discardVmwareConfigDraft');
+let vmwareDraftExists = false;
+let vmwareConfigCanSave = false;
+let vmwareConfigCanTest = false;
+let vmwareConfigCanDraft = false;
+let localDraftKey = '';
+function readLocalDraft(key) {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(key));
+    if (value && typeof value.username === 'string' && typeof value.vmx === 'string'
+        && typeof value.monitor_ip === 'string') return value;
+  } catch {}
+  return null;
+}
+function saveLocalDraft(key, fields, monitorIp) {
+  sessionStorage.setItem(key, JSON.stringify({
+    username:fields.username.value, vmx:fields.vmx.value, monitor_ip:monitorIp
+  }));
+}
+function updateVmwareConfigActions(busy = false) {
+  vmwareConfigSave.disabled = busy || !vmwareConfigCanSave;
+  saveVmwareConfigDraft.disabled = busy || !vmwareConfigCanDraft;
+  discardVmwareConfigDraft.disabled = busy || !vmwareDraftExists;
+  $('#testVmwareConfig').disabled = busy || !vmwareConfigCanTest;
+}
+function vmwareConfigPayload() {
+  return {...Object.fromEntries(new FormData(vmwareConfigForm)), use_draft:vmwareDraftExists,
+    monitor_ip:winrmSourceAddress.value.trim(), admin_compatibility:winrmBuiltinAdminCompatibility.checked};
+}
 const winrmSourceAddress = $('#winrmMonitorAddress');
+const winrmBuiltinAdminCompatibility = $('#winrmBuiltinAdminCompatibility');
+const winrmWindowsAccount = vmwareConfigForm.elements.username;
 const winrmSetupCommand = $('#winrmSetupCommand');
 const copyWinrmSetup = $('#copyWinrmSetup');
 const winrmSetupStatus = $('#winrmSetupStatus');
@@ -479,13 +584,38 @@ function isWinrmIpv4(value) {
 }
 function updateWinrmSetupCommand() {
   const monitorIp = winrmSourceAddress.value.trim();
-  const valid = isWinrmIpv4(winrmHostAddress) && isWinrmIpv4(monitorIp) && monitorIp !== winrmHostAddress;
+  const account = winrmWindowsAccount.value.trim();
+  const compatible = winrmBuiltinAdminCompatibility.checked;
+  const addressesValid = isWinrmIpv4(winrmHostAddress) && isWinrmIpv4(monitorIp) && monitorIp !== winrmHostAddress;
+  const valid = addressesValid && (!compatible || Boolean(account));
   copyWinrmSetup.disabled = !valid;
-  winrmSetupStatus.textContent = valid ? '' : '请确认宿主机 IP 和 Monitor 来源 IP 均已填写。';
+  winrmSetupStatus.textContent = !addressesValid ? '请确认宿主机 IP 和 云枢安全运营平台 来源 IP 均已填写。' :
+    (!valid ? '请先填写要核对的 Windows 账号。' : '');
+  const encodedAccount = compatible ? btoa(String.fromCharCode(...new TextEncoder().encode(account))) : '';
+  const compatibilityCommand = compatible ? String.raw`
+# 可选：仅在确认内置管理员的 WinRM 授权被拒时执行。
+$winrmAccount = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedAccount}'))
+if (-not (Get-NetIPAddress -AddressFamily IPv4 -IPAddress $hostIp -ErrorAction SilentlyContinue)) {
+    throw '当前 Windows 主机没有指定的宿主机 IP。'
+}
+$builtInAdmin = Get-CimInstance -ClassName Win32_UserAccount -Filter 'LocalAccount=True' |
+    Where-Object { $_.SID -match '^S-1-5-21-(\d+-){3}500$' } | Select-Object -First 1
+if (-not $builtInAdmin -or $winrmAccount -notin @($builtInAdmin.Name, ".\$($builtInAdmin.Name)", "$computerName\$($builtInAdmin.Name)")) {
+    throw '填写的 Windows 账号与本机内置管理员（RID 500）不匹配。'
+}
+$policyPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+$adminPolicy = Get-ItemProperty -LiteralPath $policyPath
+if ($adminPolicy.FilterAdministratorToken -eq 1) {
+    Set-ItemProperty -LiteralPath $policyPath -Name FilterAdministratorToken -Value 0
+}
+Get-ItemProperty -LiteralPath $policyPath | Select-Object EnableLUA, FilterAdministratorToken
+# 如需恢复原先启用的管理员批准模式，将 FilterAdministratorToken 改回 1。
+` : '';
   winrmSetupCommand.value = valid ? String.raw`$ErrorActionPreference = 'Stop'
 $hostIp = '${winrmHostAddress}'
 $monitorIp = '${monitorIp}'
 $computerName = $env:COMPUTERNAME
+${compatibilityCommand}
 $listeners = Get-WSManInstance -ResourceURI 'winrm/config/Listener' -Enumerate
 $listener = $listeners | Where-Object { $_.Transport -eq 'HTTPS' -and $_.Address -in @("*", "IP:$hostIp") } | Select-Object -First 1
 
@@ -505,7 +635,7 @@ if ($listener) {
 
 $ruleName = "Monitor3-WinRM-HTTPS-$hostIp-$monitorIp"
 if (-not (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
-    New-NetFirewallRule -Name $ruleName -DisplayName "WinRM HTTPS from Monitor 3.0 ($monitorIp)" -Direction Inbound -Action Allow -Protocol TCP -LocalAddress $hostIp -LocalPort 5986 -RemoteAddress $monitorIp | Out-Null
+    New-NetFirewallRule -Name $ruleName -DisplayName "WinRM HTTPS from 云枢安全运营平台 ($monitorIp)" -Direction Inbound -Action Allow -Protocol TCP -LocalAddress $hostIp -LocalPort 5986 -RemoteAddress $monitorIp | Out-Null
 }
 
 winrm enumerate winrm/config/listener
@@ -515,6 +645,8 @@ winrm enumerate winrm/config/listener
 ` : '';
 }
 winrmSourceAddress.addEventListener('input', updateWinrmSetupCommand);
+winrmBuiltinAdminCompatibility.addEventListener('change', updateWinrmSetupCommand);
+winrmWindowsAccount.addEventListener('input', updateWinrmSetupCommand);
 copyWinrmSetup.addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(winrmSetupCommand.value);
@@ -527,10 +659,19 @@ copyWinrmSetup.addEventListener('click', async () => {
 });
 let vmwareRecoveryAsset;
 let vmwareRecoverySettings;
+const vmwareRestartButtons = [$('#manualVmwareRestart'), $('#hardVmwareReset')];
+let vmwareRestartRequest;
 function updateVmwareRecoveryControls() {
   const settings = vmwareRecoverySettings;
+  $('#vmwareFallbackPanel').hidden = !settings?.enabled;
+  $('#vmwareFallbackState').textContent = settings?.hard_fallback ? '自动强制重置已开启' : '自动强制重置已关闭';
+  $('#vmwareFallbackToggle').textContent = settings?.hard_fallback ? '关闭自动强制重置' : '开启自动强制重置';
+  $('#vmwareFallbackToggle').disabled = !settings?.bound || !settings?.ready;
   vmwareRecoverySave.textContent = settings?.enabled ? '停用自动恢复' : '启用自动恢复';
   vmwareRecoverySave.disabled = !settings || !(settings.ready || settings.enabled);
+  const restartDisabled = vmwareRestartRequest === vmwareRecoveryAsset ||
+    !settings?.ready || ['pending','running','retry'].includes(settings.last_run?.status);
+  vmwareRestartButtons.forEach(button => { button.disabled = restartDisabled; });
 }
 async function openVmwareRecovery(asset) {
   vmwareRecoveryAsset = asset;
@@ -559,9 +700,9 @@ async function openVmwareRecovery(asset) {
       : '请先点击「配置宿主机」填写 WinRM 账号、证书和虚拟机路径。';
     const run = settings.last_run;
     const labels = {pending:'等待执行', running:'正在执行', dead:'执行失败或结果待确认',
-                    RESET_OK:'已接受软重启命令', START_OK:'已接受启动命令', SKIPPED:'条件已变化，已跳过'};
+                    RESET_OK:'已接受软重启命令', HARD_RESET_OK:'已接受强制重置命令', START_OK:'已接受启动命令', SKIPPED:'条件已变化，已跳过'};
     $('#vmwareRecoveryResult').textContent = run
-      ? '最近一次 · ' + fmt(run.updated_at) + ' · ' + (labels[run.last_error] || labels[run.status] || run.status)
+      ? '最近一次 · ' + fmt(run.updated_at) + ' · ' + (labels[run.last_error] || run.last_error || labels[run.status] || run.status)
       : '暂无执行记录';
   } catch (error) {
     if (vmwareRecoveryAsset === asset) {
@@ -577,12 +718,33 @@ $('#assetRows').addEventListener('click', event => {
   if (row) openVmwareRecovery({path:'/api/v1/assets/' + encodeURIComponent(row.id) + '/vmware-recovery',
     headers:wsHeader(), label:row.name + ' · ' + row.ip});
 });
+$('#vmwareFallbackToggle').addEventListener('click', async event => {
+  const asset = vmwareRecoveryAsset;
+  const settings = vmwareRecoverySettings;
+  if (!settings?.enabled || !settings.bound || event.currentTarget.disabled) return;
+  const next = !settings.hard_fallback;
+  if (next && !confirm(`允许在软重启失败或超时、复核仍离线后强制重置 ${asset.label} 一次？未落盘数据可能丢失。`)) return;
+  event.currentTarget.disabled = true;
+  vmwareRecoverySave.disabled = true;
+  try {
+    const result = await api(asset.path, {method:'PUT', headers:asset.headers,
+      body:JSON.stringify({enabled:true, hard_fallback:next})});
+    if (vmwareRecoverySettings !== settings) return;
+    settings.hard_fallback = result.hard_fallback;
+    $('#vmwareRecoveryStatus').textContent = next ? '已允许自动强制重置。' : '已关闭自动强制重置，保留自动启动和软重启。';
+  } catch (error) {
+    if (vmwareRecoverySettings === settings) $('#vmwareRecoveryStatus').textContent = error.message;
+  } finally {
+    if (vmwareRecoverySettings === settings) updateVmwareRecoveryControls();
+  }
+});
 vmwareRecoveryForm.addEventListener('submit', async event => {
   event.preventDefault();
   if (vmwareRecoverySave.disabled) return;
   const asset = vmwareRecoveryAsset;
   const enabled = !vmwareRecoverySettings.enabled;
   vmwareRecoverySave.disabled = true;
+  $('#vmwareFallbackToggle').disabled = true;
   try {
     const result = await api(asset.path, {method:'PUT', headers:asset.headers,
       body:JSON.stringify({enabled})});
@@ -598,10 +760,42 @@ vmwareRecoveryForm.addEventListener('submit', async event => {
   }
 });
 
+async function submitVmwareRestart(event) {
+  const button = event.currentTarget;
+  const asset = vmwareRecoveryAsset;
+  if (button.disabled || !asset) return;
+  const hardReset = button.id === 'hardVmwareReset';
+  const message = hardReset
+    ? `提交 ${asset.label} 的强制重置任务。确认仍离线后，运行中的虚拟机会被立即重置，未保存的数据可能丢失。请输入操作原因。`
+    : `提交 ${asset.label} 的手动恢复任务。确认仍离线后，将尝试软重启或启动。请输入操作原因。`;
+  const reason = prompt(message)?.trim();
+  if (!reason) return;
+  vmwareRestartRequest = asset;
+  updateVmwareRecoveryControls();
+  try {
+    await api(asset.path + '/restart', {method:'POST', headers:asset.headers, body:JSON.stringify({reason, hard_reset:hardReset})});
+    if (vmwareRecoveryAsset !== asset) return;
+    vmwareRecoverySettings.last_run = {status:'pending'};
+    $('#vmwareRecoveryResult').textContent = '手动恢复任务已入队。重新打开此窗口可查看执行结果。';
+    $('#vmwareRecoveryStatus').textContent = '任务执行前会再次核对离线状态。';
+  } catch (error) {
+    if (vmwareRecoveryAsset === asset) $('#vmwareRecoveryStatus').textContent = error.message;
+  } finally {
+    if (vmwareRestartRequest === asset) vmwareRestartRequest = null;
+    if (vmwareRecoveryAsset === asset) updateVmwareRecoveryControls();
+  }
+}
+vmwareRestartButtons.forEach(button => button.addEventListener('click', submitVmwareRestart));
+
 openVmwareConfig.addEventListener('click', async () => {
   const asset = vmwareRecoveryAsset;
   vmwareConfigForm.reset();
-  vmwareConfigSave.disabled = true;
+  localDraftKey = '';
+  saveVmwareConfigDraft.textContent = '暂存';
+  vmwareConfigForm.elements.password.disabled = true;
+  vmwareConfigForm.elements.ca_pem.disabled = true;
+  vmwareDraftExists = vmwareConfigCanSave = vmwareConfigCanTest = vmwareConfigCanDraft = false;
+  updateVmwareConfigActions();
   $('#winrmSetup').open = false;
   winrmHostAddress = '';
   winrmSourceAddress.value = isWinrmIpv4(location.hostname) ? location.hostname : '';
@@ -614,18 +808,43 @@ openVmwareConfig.addEventListener('click', async () => {
     const config = await api(asset.path + '/config', {headers:asset.headers});
     if (vmwareRecoveryAsset !== asset || !vmwareConfigDialog.open) return;
     winrmHostAddress = config.host_ip;
-    updateWinrmSetupCommand();
     const fields = vmwareConfigForm.elements;
-    fields.username.value = config.username;
-    fields.vmx.value = config.vmx;
-    fields.password.required = !config.has_password;
-    fields.password.placeholder = config.has_password ? '留空保留已保存密码' : '请输入宿主机密码';
-    fields.ca_pem.required = !config.has_certificate;
+    if (!config.secure_configuration) {
+      const workspace = new Headers(asset.headers).get('X-Workspace-ID') || 'default';
+      localDraftKey = JSON.stringify(['vmware-form-v1',workspace,asset.path,config.host_ip]);
+    }
+    fields.password.disabled = fields.ca_pem.disabled = Boolean(localDraftKey);
+    const draft = localDraftKey ? readLocalDraft(localDraftKey) : config.draft;
+    vmwareDraftExists = Boolean(draft);
+    fields.username.value = draft ? draft.username : config.username;
+    fields.vmx.value = draft ? draft.vmx : config.vmx;
+    const hasPassword = draft ? draft.has_password : config.has_password;
+    fields.password.required = !hasPassword;
+    fields.password.placeholder = hasPassword ? '留空保留已存密码' : '请输入宿主机密码';
+    if (draft) {
+      fields.ca_pem.value = draft.ca_pem || '';
+      winrmSourceAddress.value = draft.monitor_ip;
+      winrmBuiltinAdminCompatibility.checked = !localDraftKey && Boolean(draft.admin_compatibility);
+    }
+    fields.ca_pem.required = draft ? !draft.ca_pem : !config.has_certificate;
+    updateWinrmSetupCommand();
     $('#vmwareConfigHost').textContent = config.host_ip ? '宿主机 ' + config.host_ip + ' · WinRM 5986' : '未设置宿主机 IP';
     const message = !config.monitored || !config.host_ip ? '请先在资产编辑中填写归属物理机 IP，并启用持续存活监控。'
-      : !config.secure_configuration ? '请通过 HTTPS 或本机 SSH 隧道重新打开 Monitor，再保存宿主机凭据。' : '';
-    $('#vmwareConfigStatus').textContent = message;
-    vmwareConfigSave.disabled = Boolean(message);
+      : !config.secure_configuration ? '请通过 HTTPS 或本机 SSH 隧道重新打开 云枢安全运营平台，再保存宿主机凭据。' : '';
+    $('#vmwareConfigStatus').textContent = message || (draft ? '已恢复暂存配置，请继续填写后正式保存。' : '');
+    vmwareConfigCanSave = !message;
+    vmwareConfigCanTest = !message && config.has_password && config.has_certificate;
+    vmwareConfigCanDraft = true;
+    if (localDraftKey) {
+      saveVmwareConfigDraft.textContent = '暂存到本页';
+      fields.password.placeholder = '请通过 HTTPS 输入密码';
+      fields.ca_pem.placeholder = '请通过 HTTPS 填写证书';
+      $('#vmwareConfigStatus').textContent = (draft ? '已恢复本页暂存。' : '') +
+        '当前连接仅可在本标签页暂存账号、VMX 路径和来源 IP。刷新可恢复，关闭标签页后失效。密码和证书请在 HTTPS 页面填写，本页草稿不会跨地址同步。';
+    } else {
+      fields.ca_pem.placeholder = '-----BEGIN CERTIFICATE-----';
+    }
+    updateVmwareConfigActions();
   } catch (error) {
     if (vmwareRecoveryAsset === asset) $('#vmwareConfigStatus').textContent = error.message;
   }
@@ -634,17 +853,89 @@ vmwareConfigForm.addEventListener('submit', async event => {
   event.preventDefault();
   if (vmwareConfigSave.disabled) return;
   const asset = vmwareRecoveryAsset;
-  vmwareConfigSave.disabled = true;
+  updateVmwareConfigActions(true);
   try {
     await api(asset.path + '/config', {method:'PUT', headers:asset.headers,
-      body:JSON.stringify(Object.fromEntries(new FormData(vmwareConfigForm)))});
+      body:JSON.stringify(vmwareConfigPayload())});
     if (vmwareRecoveryAsset !== asset || !vmwareConfigDialog.open) return;
-    vmwareConfigDialog.close();
-    await openVmwareRecovery(asset);
+    vmwareConfigForm.elements.password.value = '';
+    vmwareConfigForm.elements.ca_pem.value = '';
+    vmwareConfigForm.elements.password.required = false;
+    vmwareConfigForm.elements.ca_pem.required = false;
+    vmwareDraftExists = false;
+    vmwareConfigCanTest = true;
+    $('#vmwareConfigStatus').textContent = '配置已保存。可测试 WinRM、VMX 文件和 vmrun list。';
   } catch (error) {
     if (vmwareRecoveryAsset === asset) $('#vmwareConfigStatus').textContent = error.message;
   } finally {
-    if (vmwareRecoveryAsset === asset) vmwareConfigSave.disabled = false;
+    if (vmwareRecoveryAsset === asset) updateVmwareConfigActions();
+  }
+});
+saveVmwareConfigDraft.addEventListener('click', async () => {
+  const asset = vmwareRecoveryAsset;
+  if (!asset || saveVmwareConfigDraft.disabled) return;
+  updateVmwareConfigActions(true);
+  try {
+    if (localDraftKey) {
+      try {
+        saveLocalDraft(localDraftKey, vmwareConfigForm.elements, winrmSourceAddress.value.trim());
+        vmwareDraftExists = true;
+        $('#vmwareConfigStatus').textContent = '已暂存账号、VMX 路径和来源 IP。仅本标签页有效，关闭后失效。密码和证书未保存。';
+      } catch {
+        $('#vmwareConfigStatus').textContent = '浏览器无法暂存，请允许网站存储或使用 HTTPS 页面。';
+      }
+      return;
+    }
+    await api(asset.path + '/config/draft', {method:'PUT', headers:asset.headers,
+      body:JSON.stringify(vmwareConfigPayload())});
+    if (vmwareRecoveryAsset !== asset || !vmwareConfigDialog.open) return;
+    vmwareDraftExists = true;
+    const password = vmwareConfigForm.elements.password;
+    if (password.value) {
+      password.value = '';
+      password.required = false;
+      password.placeholder = '已加密暂存，留空保留密码';
+    }
+    $('#vmwareConfigStatus').textContent = '暂存成功，下次打开可继续填写。正式保存后才应用配置。';
+  } catch (error) {
+    if (vmwareRecoveryAsset === asset) $('#vmwareConfigStatus').textContent = error.message;
+  } finally {
+    if (vmwareRecoveryAsset === asset) updateVmwareConfigActions();
+  }
+});
+discardVmwareConfigDraft.addEventListener('click', async () => {
+  const asset = vmwareRecoveryAsset;
+  if (!asset || discardVmwareConfigDraft.disabled) return;
+  if (!confirm('清除暂存内容并重新读取已保存的配置？')) return;
+  updateVmwareConfigActions(true);
+  try {
+    if (localDraftKey) sessionStorage.removeItem(localDraftKey);
+    else await api(asset.path + '/config/draft', {method:'DELETE', headers:asset.headers});
+    if (vmwareRecoveryAsset !== asset || !vmwareConfigDialog.open) return;
+    vmwareConfigDialog.close();
+    openVmwareConfig.click();
+  } catch (error) {
+    if (vmwareRecoveryAsset === asset) {
+      $('#vmwareConfigStatus').textContent = error.message;
+      updateVmwareConfigActions();
+    }
+  }
+});
+$('#testVmwareConfig').addEventListener('click', async event => {
+  const asset = vmwareRecoveryAsset;
+  const button = event.currentTarget;
+  if (!asset || button.disabled) return;
+  updateVmwareConfigActions(true);
+  $('#vmwareConfigStatus').textContent = '正在测试已保存的宿主机配置…';
+  try {
+    await api(asset.path + '/config/test', {method:'POST', headers:asset.headers});
+    if (vmwareRecoveryAsset === asset && vmwareConfigDialog.open) {
+      $('#vmwareConfigStatus').textContent = 'WinRM、VMX 路径和 vmrun list 验证通过。首次通过将按通知设置投递。';
+    }
+  } catch (error) {
+    if (vmwareRecoveryAsset === asset && vmwareConfigDialog.open) $('#vmwareConfigStatus').textContent = error.message;
+  } finally {
+    if (vmwareRecoveryAsset === asset && vmwareConfigDialog.open) updateVmwareConfigActions();
   }
 });
 
@@ -755,10 +1046,66 @@ reminderForm.addEventListener('click', async event => {
     button.disabled = false;
   }
 });
-async function loadAssets(){ensureListControls('assets','#assetRows',assetFilters);const rows=await listApi('assets','/api/v1/assets',{headers:wsHeader()});assetCache=rows;$('#assetRows').innerHTML=rows.map(x=>{let a={};try{a=JSON.parse(x.attributes_json||'{}')}catch(e){}const network=[a.mac_address,a.physical_host_ip?`宿主 ${a.physical_host_ip}`:''].filter(Boolean).join(' · ')||'--';return `<tr><td><input class="asset-select" type="checkbox" value="${esc(x.id)}" aria-label="选择 ${esc(x.name)}"></td><td>${esc(x.name)}</td><td>${esc(x.asset_type)}</td><td>${esc(x.ip||'--')}</td><td>${esc(network)}</td><td>${esc(x.site||'--')}</td><td>${esc((a.tags||[]).join('、')||'--')}</td><td>${badge(x.criticality)}</td><td>${badge(x.status)}</td><td>${esc(x.source)}</td><td><button class="secondary" data-asset-edit="${esc(x.id)}">编辑</button>${x.ip&&x.source==='host-monitor'&&a.monitor_enabled!==false?`<button class="secondary" data-asset-reminder="${esc(x.id)}">下线提醒</button>`:''}${x.asset_type==='virtual'?`<button class="secondary" data-vmware-recovery="${esc(x.id)}">VMware 恢复</button>${a.vmware_recovery?'<span class="badge ok">已启用</span>':''}`:''}</td></tr>`}).join('')||socEmpty(11);updateAssetSelection()}
+async function loadAssets(){ensureListControls('assets','#assetRows',assetFilters);const rows=await listApi('assets','/api/v1/assets',{headers:wsHeader()});assetCache=rows;$('#assetRows').innerHTML=rows.map(x=>{let a={};try{a=JSON.parse(x.attributes_json||'{}')}catch(e){}const network=[a.mac_address,a.physical_host_ip?`宿主 ${a.physical_host_ip}`:''].filter(Boolean).map(value=>`<span class="asset-network-line">${esc(value)}</span>`).join('')||'--';return `<tr><td><input class="asset-select" type="checkbox" value="${esc(x.id)}" aria-label="选择 ${esc(x.name)}"></td><td>${esc(x.name)}</td><td>${esc(x.asset_type)}</td><td>${esc(x.ip||'--')}</td><td>${network}</td><td>${esc(x.site||'--')}</td><td>${esc((a.tags||[]).join('、')||'--')}</td><td>${badge(x.criticality)}</td><td>${badge(x.status)}</td><td>${esc(x.source)}</td><td><div class="row-actions"><button class="secondary" data-asset-edit="${esc(x.id)}">编辑</button>${x.ip&&x.source==='host-monitor'&&a.monitor_enabled!==false?`<button class="secondary" data-asset-reminder="${esc(x.id)}">下线提醒</button>`:''}${x.asset_type==='virtual'?`<button class="secondary" data-vmware-recovery="${esc(x.id)}">VMware 恢复</button>${a.vmware_recovery?'<span class="badge ok">已启用</span>':''}`:''}</div></td></tr>`}).join('')||socEmpty(11);updateAssetSelection()}
 function selectedAssetIds(){return [...document.querySelectorAll('.asset-select:checked')].map(x=>x.value)}
 function updateAssetSelection(){const boxes=[...document.querySelectorAll('.asset-select')],selected=boxes.filter(x=>x.checked).length,all=$('#assetSelectPage');$('#assetSelectedCount').textContent=String(selected);$('#deleteSelectedAssets').disabled=selected===0;all.checked=boxes.length>0&&selected===boxes.length;all.indeterminate=selected>0&&selected<boxes.length}
-async function loadPrevention(){ensureListControls('vulnerabilities','#vulnRows',preventionFilters);ensureListControls('baselines','#baselineRows',preventionFilters);const [v,b]=await Promise.all([listApi('vulnerabilities','/api/v1/vulnerabilities',{headers:wsHeader()}),listApi('baselines','/api/v1/baselines',{headers:wsHeader()})]);$('#vulnRows').innerHTML=v.map(x=>`<tr><td>${esc(x.cve||x.title)}</td><td>${esc(x.asset_name||x.asset_ip||'--')}</td><td>${badge(x.severity)}</td><td>${badge(x.status)}</td></tr>`).join('')||socEmpty(4);$('#baselineRows').innerHTML=b.map(x=>`<tr><td>${esc(x.title)}</td><td>${esc(x.standard)}</td><td>${badge(x.severity)}</td><td>${badge(x.status)}</td></tr>`).join('')||socEmpty(4)}
+async function loadPrevention(){
+ const headers=wsHeader();
+ await Promise.all([['vulnerabilities','#vulnRows'],['baselines','#baselineRows']].map(async ([key,target])=>{
+   ensureListControls(key,target,preventionFilters);
+   const body=$(target), vuln=key==='vulnerabilities';
+   body.innerHTML=socEmpty(4,'正在读取…');
+   try{
+     const rows=await listApi(key,'/api/v1/'+key,{headers});
+     const filtered=Object.values(listInfo(key).filters||{}).some(Boolean)||listInfo(key).page>1;
+     const emptyMessage=filtered?'无匹配结果，请重置筛选':vuln?'尚未录入漏洞，可通过右上角录入漏洞。':'尚未录入基线检查结果，可通过右上角录入检查结论。';
+     body.innerHTML=rows.map(x=>`<tr><td>${esc(vuln?[x.cve,x.title].filter(Boolean).join(' · '):x.title)}</td><td>${esc(vuln?x.asset_name||x.asset_ip||'—':[x.standard,x.asset_ip].filter(Boolean).join(' · '))}</td><td>${badge(x.severity)}</td><td>${badge(x.status)}</td></tr>`).join('')||socEmpty(4,emptyMessage);
+   }catch(error){body.innerHTML=socEmpty(4,'数据读取失败 · '+esc(error.message))}
+ }));
+}
+document.body.insertAdjacentHTML('beforeend',`<dialog id="findingDialog" class="soc-dialog"><form id="findingForm">
+ <div class="dialog-head"><h2></h2><button type="button" class="secondary" data-close-dialog="findingDialog">关闭</button></div>
+ <label>标题<input name="title" maxlength="300" required></label>
+ <label>关联资产 IP（可选）<input name="ip" maxlength="45" placeholder="填写当前工作空间中的完整 IP"></label>
+ <label>等级<select name="severity"><option value="low">低</option><option value="medium" selected>中</option><option value="high">高</option><option value="critical">严重</option></select></label>
+ <label>漏洞编号（可选）<input name="cve" maxlength="100"></label>
+ <label>检查标准<input name="standard" maxlength="100" required></label>
+ <label>检查项编号<input name="control_id" maxlength="100" required></label>
+ <label>检查结论<select name="status" required><option value="">请选择</option><option value="passed">通过</option><option value="failed">未通过</option><option value="waived">豁免</option><option value="unknown">未知</option></select></label>
+ <span role="status"></span><button type="submit">保存记录</button>
+</form></dialog>`);
+const findingForm=$('#findingForm');
+$('#prevention').addEventListener('click',e=>{
+ const key=e.target.closest('[data-finding]')?.dataset.finding;
+ if(!key||!requireToken())return;
+ findingForm.reset();findingForm.dataset.kind=key;
+ findingForm.querySelector('h2').textContent=key==='baselines'?'录入基线结果':'录入漏洞';
+ findingForm.querySelector('[role=status]').textContent='';
+ for(const name of ['standard','control_id','status','cve']){
+   const field=findingForm.elements.namedItem(name);
+   field.disabled=field.parentElement.hidden=(name==='cve')===(key==='baselines');
+ }
+ $('#findingDialog').showModal();
+});
+findingForm.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const data=Object.fromEntries(new FormData(findingForm)), headers=wsHeader(),key=findingForm.dataset.kind;
+ const button=findingForm.querySelector('[type=submit]'),status=findingForm.querySelector('[role=status]');
+ if(button.disabled)return;
+ button.disabled=true;status.textContent='正在保存…';
+ try{
+   if(data.ip.trim()){
+     const rows=await api('/api/v1/assets?ip='+encodeURIComponent(data.ip.trim())+'&page_size=200',{headers});
+     const matches=rows.filter(r=>r.ip===data.ip.trim());
+     if(matches.length!==1)throw Error('未找到唯一匹配的资产，请核对 IP');
+     data.asset_id=matches[0].id;
+   }
+   delete data.ip;
+   await api('/api/v1/'+key,{method:'POST',headers,body:JSON.stringify(data)});
+   $('#findingDialog').close();show('已保存记录');await loadPrevention();
+ }catch(error){status.textContent=error.message}
+ finally{button.disabled=false}
+});
 const selectedAlertIds=()=>[...document.querySelectorAll('.alert-select:checked')].map(x=>x.value);
 document.body.insertAdjacentHTML('beforeend', `
 <dialog id="alertInvestigation" class="soc-dialog wide-dialog" aria-labelledby="alertInvestigationTitle">
@@ -850,9 +1197,29 @@ $('#alertInvestigationNote').addEventListener('submit', async event => {
   }
 });
 function updateAlertSelection(){const boxes=[...document.querySelectorAll('.alert-select')],selected=boxes.filter(x=>x.checked).length,all=$('#alertSelectAll');$('#alertSelectedCount').textContent=String(selected);all.checked=boxes.length>0&&selected===boxes.length;all.indeterminate=selected>0&&selected<boxes.length}
-async function loadAlerts(){ensureListControls('soc-alerts','#alertRows',socAlertFilters);const rows=await listApi('soc-alerts','/api/v1/alerts',{headers:wsHeader()});$('#alertRows').innerHTML=rows.map(x=>`<tr><td class="select-cell"><input class="alert-select" type="checkbox" value="${esc(x.id)}" aria-label="选择该告警"></td><td>${fmt(x.occurred_at)}</td><td>${esc(x.title)}</td><td>${esc(x.src_ip||'--')}</td><td>${esc(x.source_location||'未知')}</td><td>${esc(x.dst_ip||'--')}</td><td>${esc(x.source)}</td><td>${badge(x.severity)}</td><td class="mitre" title="MITRE ATT&CK 技术映射">${esc(x.mitre_technique||'待映射')}</td><td>${badge(x.status)}</td><td><div class="row-actions"><button class="secondary" data-alert-investigation="${esc(x.id)}">调查</button><button class="secondary" data-alert-status="investigating" data-alert-id="${esc(x.id)}">研判中</button><button data-alert-status="closed" data-alert-id="${esc(x.id)}">关闭</button><button class="danger" data-alert-status="suppressed" data-alert-id="${esc(x.id)}">抑制</button></div></td></tr>`).join('')||socEmpty(11);updateAlertSelection()}
+async function loadAlerts(){ensureListControls('soc-alerts','#alertRows',socAlertFilters);const rows=await listApi('soc-alerts','/api/v1/alerts',{headers:wsHeader()});$('#alertRows').innerHTML=rows.map(x=>`<tr><td class="select-cell"><input class="alert-select" type="checkbox" value="${esc(x.id)}" aria-label="选择该告警"></td><td>${fmt(x.occurred_at)}</td><td>${esc(x.title)}</td><td>${esc(x.src_ip||'--')}</td><td>${esc(sourceLocationLabel(x.source_location))}</td><td>${esc(x.dst_ip||'--')}</td><td>${esc(x.source)}</td><td>${badge(x.severity)}</td><td class="mitre" title="MITRE ATT&CK 技术映射">${esc(x.mitre_technique||'待映射')}</td><td>${badge(x.status)}</td><td><div class="row-actions"><button class="secondary" data-alert-investigation="${esc(x.id)}">调查</button><button class="secondary" data-alert-status="investigating" data-alert-id="${esc(x.id)}">研判中</button><button data-alert-status="closed" data-alert-id="${esc(x.id)}">关闭</button><button class="danger" data-alert-status="suppressed" data-alert-id="${esc(x.id)}">抑制</button></div></td></tr>`).join('')||socEmpty(11);updateAlertSelection()}
 async function loadThreats(){ensureListControls('threat-models','#threatRows',[{name:'q',label:'模型 / MITRE'},{name:'severity',label:'等级'},{name:'enabled',label:'状态',type:'select',options:[['1','已启用'],['0','已停用']]}]);const rows=await listApi('threat-models','/api/v1/threat-models',{headers:wsHeader()});$('#threatRows').innerHTML=rows.map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(x.mitre_tactic||'--')}</td><td class="mitre">${esc(x.mitre_technique||'--')}</td><td>${badge(x.severity)}</td><td>${badge(x.enabled?'enabled':'disabled')}</td><td><button class="secondary" data-threat-toggle="${esc(x.id)}" data-threat-enabled="${x.enabled?'false':'true'}">${x.enabled?'停用':'启用'}</button></td></tr>`).join('')||socEmpty(6)}
-async function loadReports(){ensureListControls('reports','#reportRows',[{name:'q',label:'报告名称 / 摘要'},{name:'report_type',label:'周期',type:'select',options:[['daily','日报'],['weekly','周报'],['monthly','月报']]},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}]);const [rows,templates]=await Promise.all([listApi('reports','/api/v1/reports',{headers:wsHeader()}),api('/api/v1/report-templates?page_size=100',{headers:wsHeader()})]);$('#reportTemplateSelect').innerHTML='<option value="">使用周期默认模板</option>'+templates.map(x=>`<option value="${esc(x.id)}">${esc(x.name)} · ${esc(x.report_type)}</option>`).join('');$('#reportRows').innerHTML=rows.map(x=>`<tr><td>${fmt(x.created_at)}</td><td>${esc(x.title)}</td><td>${esc(x.report_type)}</td><td>${esc(x.summary)}</td><td>${esc(x.created_by)}</td></tr>`).join('')||socEmpty(5)}
+let downloadableReports = [];
+function downloadReport(row) {
+  const metrics = row.content || JSON.parse(row.content_json || '{}');
+  const lines = [row.title, '统计周期  '+fmt(row.period_start)+' — '+fmt(row.period_end),
+    '生成时间  '+fmt(row.created_at), '生成人  '+row.created_by, '', row.summary, '',
+    '告警总数  '+metrics.events, '独立来源  '+metrics.unique_sources, '已关闭  '+metrics.closed,
+    '', '告警等级', ...(metrics.severity || []).map(x=>x.severity+'    '+x.count),
+    '', '主要威胁', ...(metrics.top_threats || []).map(x=>x.title+'    '+x.count)];
+  if (metrics.template) lines.push('', '报告模板  '+metrics.template.name, ...metrics.template.sections);
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob(['\uFEFF'+lines.join('\r\n')], {type:'text/plain;charset=utf-8'}));
+  link.download = row.title.replace(/[\\/:*?"<>|]/g,'-')+'.txt';
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+}
+$('#reportRows').addEventListener('click',event=>{
+  const button = event.target.closest('[data-download-report]');
+  const row = button && downloadableReports.find(x=>x.id===button.dataset.downloadReport);
+  if(row) downloadReport(row);
+});
+async function loadReports(){ensureListControls('reports','#reportRows',[{name:'q',label:'报告名称 / 摘要'},{name:'report_type',label:'周期',type:'select',options:[['daily','日报'],['weekly','周报'],['monthly','月报']]},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}]);const [rows,templates]=await Promise.all([listApi('reports','/api/v1/reports',{headers:wsHeader()}),api('/api/v1/report-templates?page_size=100',{headers:wsHeader()})]);$('#reportTemplateSelect').innerHTML='<option value="">使用周期默认模板</option>'+templates.map(x=>`<option value="${esc(x.id)}">${esc(x.name)} · ${esc(x.report_type)}</option>`).join('');downloadableReports = rows;$('#reportRows').innerHTML=rows.map(x=>`<tr><td>${fmt(x.created_at)}</td><td>${esc(x.title)}</td><td>${esc(x.report_type)}</td><td>${esc(x.summary)}</td><td>${esc(x.created_by)}</td><td><button class="secondary" data-download-report="${esc(x.id)}">下载报告</button></td></tr>`).join('')||socEmpty(6)}
 async function loadAnalysis(){ensureListControls('ai-analyses','#aiRows',[{name:'q',label:'模型 / 分析类型'},{name:'status',label:'状态'},{name:'analysis_type',label:'分析类型'},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}]);const [status,rows]=await Promise.all([api('/api/v1/ai/status',{headers:wsHeader()}),listApi('ai-analyses','/api/v1/ai/analyses',{headers:wsHeader()})]);$('#aiState').textContent=status.enabled&&status.key_configured?`${status.model} · GPT 已启用`:'本地规则研判可用';$('#runAi').disabled=false;$('#aiRows').innerHTML=rows.map(x=>`<tr><td>${fmt(x.created_at)}</td><td>${esc(x.analysis_type)}</td><td>${esc(x.model)}</td><td>${badge(x.status)}</td></tr>`).join('')||socEmpty(4)}
 async function loadNotificationChannels(){if(!state.token){$('#notificationSummary').textContent='设置管理员访问令牌后管理通知渠道';return []}const rows=await api('/api/v1/notification-channels',{headers:wsHeader()});const labels={wechat:'企业微信',smtp:'邮件',sms_webhook:'短信网关'};$('#notificationSummary').textContent=rows.length?rows.map(x=>`${labels[x.provider]}：${x.enabled?'已启用':'已停用'}${x.has_secret?' · 密钥已配置':''}`).join(' ｜ '):'当前使用服务器配置文件中的默认通知渠道';return rows}
 const retentionLabels={security_events_days:'安全事件',parse_failures_days:'解析失败',host_checks_days:'主机探测',vpn_sessions_days:'VPN 会话',notification_logs_days:'通知日志',audit_logs_days:'审计日志'};
@@ -909,7 +1276,7 @@ document.addEventListener('click',async e=>{
   try{await api('/api/v1/data/retention',{method:'PUT',body:JSON.stringify({retention:values,reason,confirm_shortening:shorter.length>0})});retentionSnapshot={...retentionSnapshot,...values};$('#retentionResult').textContent='已保存，下个维护周期生效';show('保留策略已保存')}catch(x){show(x.message,true)}finally{$('#saveRetention').disabled=false}
 });
 Object.assign(loaders,{workspace:loadWorkspace,assets:loadAssets,prevention:loadPrevention,alerts:loadAlerts,threats:loadThreats,reports:loadReports,analysis:loadAnalysis,dataops:loadDataOps,notifications:loadNotificationSettings});
-document.addEventListener('click',async e=>{const report=e.target.closest('[data-report]');if(report){if(!requireToken())return;const buttons=[...document.querySelectorAll('[data-report]')];buttons.forEach(x=>x.disabled=true);const old=report.textContent;report.textContent='正在生成…';$('#reportProgress').textContent=`正在生成${{daily:'日报',weekly:'周报',monthly:'月报'}[report.dataset.report]||'报告'}，请稍候`;try{const result=await api('/api/v1/reports/generate',{method:'POST',headers:wsHeader(),body:JSON.stringify({report_type:report.dataset.report,template_id:$('#reportTemplateSelect').value||undefined,reason:'Web 生成运营报告'})});$('#reportProgress').textContent=`生成完成：${result.title}`;show(result.summary);await loadReports()}catch(x){$('#reportProgress').textContent=`生成失败：${x.message}`;show(x.message,true)}finally{report.textContent=old;buttons.forEach(x=>x.disabled=false)}}});
+document.addEventListener('click',async e=>{const report=e.target.closest('[data-report]');if(report){if(!requireToken())return;const buttons=[...document.querySelectorAll('[data-report]')];buttons.forEach(x=>x.disabled=true);const old=report.textContent;report.textContent='正在生成…';$('#reportProgress').textContent=`正在生成${{daily:'日报',weekly:'周报',monthly:'月报'}[report.dataset.report]||'报告'}，请稍候`;try{const result=await api('/api/v1/reports/generate',{method:'POST',headers:wsHeader(),body:JSON.stringify({report_type:report.dataset.report,template_id:$('#reportTemplateSelect').value||undefined,reason:'Web 生成运营报告'})});$('#reportProgress').textContent=`生成完成：${result.title}`;const link=document.createElement('button');link.textContent='下载报告';link.type='button';link.onclick=()=>downloadReport(result);$('#reportProgress').append(' ',link);show(result.summary);await loadReports()}catch(x){$('#reportProgress').textContent=`生成失败：${x.message}`;show(x.message,true)}finally{report.textContent=old;buttons.forEach(x=>x.disabled=false)}}});
 $('#newReportTemplate').addEventListener('click',async()=>{if(!requireToken())return;const name=prompt('模板名称：');if(!name)return;const type=prompt('周期（daily/weekly/monthly/custom）：','weekly');if(!type)return;const raw=prompt('章节名称，用逗号分隔：','态势摘要,告警趋势,风险处置,改进计划');const sections=(raw||'').split(/[,，]/).map(x=>x.trim()).filter(Boolean);if(sections.length<2){show('至少需要两个章节',true);return}try{await api('/api/v1/report-templates',{method:'POST',headers:wsHeader(),body:JSON.stringify({name,report_type:type,sections,reason:'Web 创建自定义报告模板'})});show('报告模板已创建');loadReports()}catch(x){show(x.message,true)}});
 document.addEventListener('click',async e=>{const edit=e.target.closest('[data-asset-edit]');if(edit){const row=assetCache.find(x=>x.id===edit.dataset.assetEdit);if(row)openAssetEditor(row)}const alert=e.target.closest('[data-alert-status]');if(alert){if(!requireToken())return;const reason=prompt('请输入告警操作原因：');if(!reason)return;try{await api(`/api/v1/alerts/${encodeURIComponent(alert.dataset.alertId)}/status`,{method:'POST',headers:wsHeader(),body:JSON.stringify({status:alert.dataset.alertStatus,reason})});show('告警状态已更新');loadAlerts()}catch(x){show(x.message,true)}}const threat=e.target.closest('[data-threat-toggle]');if(threat){if(!requireToken())return;const reason=prompt('请输入模型启停原因：');if(!reason)return;try{await api(`/api/v1/threat-models/${encodeURIComponent(threat.dataset.threatToggle)}/toggle`,{method:'POST',headers:wsHeader(),body:JSON.stringify({enabled:threat.dataset.threatEnabled==='true',reason})});show('威胁模型状态已更新');loadThreats()}catch(x){show(x.message,true)}}});
 $('#alertSelectAll').addEventListener('change',e=>{document.querySelectorAll('.alert-select').forEach(x=>{x.checked=e.target.checked});updateAlertSelection()});
@@ -939,7 +1306,7 @@ async function trackDiscovery(job){const headers=wsHeader();sessionStorage.setIt
 function discoveryFailure(error){$('#discoveryResult').textContent=error.message;if(['save_failed','interrupted'].includes(error.discoveryJob?.status)&&error.discoveryJob?.result?.scan_complete){const b=document.createElement('button');b.type='button';b.textContent='重试保存（不重新扫描）';b.onclick=async()=>{b.disabled=true;try{const j=await api('/api/v1/assets/discovery-jobs/'+encodeURIComponent(error.discoveryJob.id)+'/retry-save',{method:'POST',headers:wsHeader()});const r=await trackDiscovery(j);$('#discoveryResult').textContent=`保存成功：新增 ${r.created} 项`;await loadAssets();}catch(e){discoveryFailure(e);}};$('#discoveryResult').append(b);}}
 $('#discoverAssets').addEventListener('click',()=>{if(!requireToken())return;$('#assetDiscoveryForm').reset();$('#discoveryPing').checked=$('#discoverySsh').checked=$('#discoveryRdp').checked=true;$('#discoveryTags').value='自动探测';$('#discoveryResult').classList.add('hidden');const old=JSON.parse(sessionStorage.getItem('monitor3_last_discovery')||'null');if(old&&JSON.stringify(old.headers)===JSON.stringify(wsHeader())){const b=document.createElement('button');b.type='button';b.textContent='查看上次任务';b.onclick=async()=>{try{const j=await api('/api/v1/assets/discovery-jobs/'+encodeURIComponent(old.id),{headers:old.headers});const r=await trackDiscovery(j);$('#discoveryResult').textContent=`已完成：扫描 ${r.scanned}，在线 ${r.online}，新增 ${r.created}`;}catch(e){discoveryFailure(e);}};$('#discoveryResult').replaceChildren(b);$('#discoveryResult').classList.remove('hidden');}$('#assetDiscoveryDialog').showModal()});
 document.querySelectorAll('[data-discovery-close]').forEach(x=>x.addEventListener('click',()=>$('#assetDiscoveryDialog').close()));
-$('#assetDiscoveryForm').addEventListener('submit',async e=>{e.preventDefault();const button=$('#startAssetDiscovery'),old=button.textContent;button.disabled=true;button.textContent='正在探测网段…';$('#discoveryResult').classList.remove('hidden');$('#discoveryResult').textContent='正在从 SOC 服务器并发探测，/24 网段通常需要数秒，请勿重复提交。';try{let result=await api('/api/v1/assets/discover',{method:'POST',headers:wsHeader(),body:JSON.stringify({async:true,network:$('#discoveryNetwork').value.trim(),ping:$('#discoveryPing').checked,ssh:$('#discoverySsh').checked,rdp:$('#discoveryRdp').checked,site:$('#discoverySite').value.trim(),tags:$('#discoveryTags').value,reason:'Web 网段自动探测并纳管'})});result=await trackDiscovery(result);$('#discoveryResult').innerHTML=`<strong>探测完成</strong><span>扫描 ${result.scanned} 个地址，在线 ${result.online}，新纳管 ${result.created}，已存在 ${result.existing}</span>`+(result.assets.length?`<div class="discovery-assets">${result.assets.map(x=>`<em>${esc(x.ip)} · ${esc(x.os_guess)} · ${esc(x.detail)}</em>`).join('')}</div>`:'');show(`网段探测完成：新增 ${result.created} 项资产`);await loadAssets()}catch(x){discoveryFailure(x);show(x.message,true)}finally{button.disabled=false;button.textContent=old}});
+$('#assetDiscoveryForm').addEventListener('submit',async e=>{e.preventDefault();const button=$('#startAssetDiscovery'),old=button.textContent;button.disabled=true;button.textContent='正在探测网段…';$('#discoveryResult').classList.remove('hidden');$('#discoveryResult').textContent='正在从 SOC 服务器并发探测，/24 网段通常需要数秒，请勿重复提交。';try{let result=await api('/api/v1/assets/discover',{method:'POST',headers:wsHeader(),body:JSON.stringify({async:true,network:$('#discoveryNetwork').value.trim(),ping:$('#discoveryPing').checked,ssh:$('#discoverySsh').checked,rdp:$('#discoveryRdp').checked,site:$('#discoverySite').value.trim(),tags:$('#discoveryTags').value,reason:'Web 网段自动探测并纳管'})});result=await trackDiscovery(result);$('#discoveryResult').innerHTML=`<strong>探测完成</strong><span>扫描 ${result.scanned} 个地址，在线 ${result.online}，新纳管 ${result.created}，已存在 ${result.existing}</span>`+(result.assets.length?`<div class="discovery-assets">${result.assets.map(x=>`<em>${esc(x.ip)} · ${x.asset_type==='network'?'疑似网络设备':'待确认服务器'} · TTL ${esc(x.ttl??'--')} · ${esc(x.os_guess)} · ${esc(x.detail)}</em>`).join('')}</div>`:'');show(`网段探测完成：新增 ${result.created} 项资产`);await loadAssets()}catch(x){discoveryFailure(x);show(x.message,true)}finally{button.disabled=false;button.textContent=old}});
 
 const notificationFields = {
   wechat: {name:'企业微信机器人', prefix:'Wechat', fields:{}, secrets:{webhook:'Webhook'}},
@@ -1053,4 +1420,30 @@ document.querySelectorAll('#notificationForms form').forEach(form => {
       fields.disabled = false;
     }
   });
+});
+
+$('#runThreatCorrelations').addEventListener('click', async event => {
+  if (!requireToken()) return;
+  const button = event.currentTarget;
+  const status = $('#threatCorrelationStatus');
+  const rows = $('#threatCorrelationRows');
+  button.disabled = true;
+  rows.innerHTML = '';
+  status.textContent = '正在分析当前工作空间的告警…';
+  try {
+    const result = await api('/api/v1/threat-models/correlations', {headers:wsHeader()});
+    rows.innerHTML = result.matches.map(item => {
+      const fanout = item.model === 'target_fanout';
+      return `<tr><td>${fanout ? '单源多目标' : '多源交叉印证'}</td><td>${fmt(item.bucket)}</td>
+        <td>${esc(item.src_ip)}</td><td>${esc(item.dst_ip || '—')}</td><td>${esc(item.alert_count)}</td>
+        <td>${esc(item.evidence_count)} 个${fanout ? '不同目标' : '不同数据源'}</td></tr>`;
+    }).join('') || socEmpty(6);
+    status.textContent = `分析了 ${result.sample_size} 条告警，显示 ${result.matches.length} 条线索。`
+      + (result.sample_limited ? '告警过多，按最新记录取样。' : '')
+      + (result.results_limited ? '结果仅显示前 50 条。' : '');
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 });

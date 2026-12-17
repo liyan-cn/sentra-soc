@@ -32,11 +32,13 @@ class CefSecurityParser:
 
     def parse(self, line: str, device_id: str) -> SecurityEvent:
         header, values = parse_cef(line)
+        from .mixed import audit_action
+        audit_action(values.get("act", ""), values.get("cat") or header[5])
         src = values.get("src") or values.get("sourceAddress")
         if not src:
             raise ParseError("CEF event has no source address")
         dst = values.get("dst") or values.get("destinationAddress")
-        category = values.get("cat") or values.get("act") or header[5] or "SecurityEvent"
+        category = values.get("cat") or header[5] or values.get("act") or "SecurityEvent"
         severity_value = (values.get("severity") or header[6] or "medium").casefold()
         severity = "critical" if severity_value in {"10", "very-high", "critical"} else (
             "high" if severity_value in {"7", "8", "9", "high"} else "medium"

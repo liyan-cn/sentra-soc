@@ -20,6 +20,7 @@ from monitor.parsers import get_parser
 from monitor.plugins.builtins import create_registry
 from monitor.services.event_service import EventService
 from monitor.sources import FileTailSource
+from monitor.services.syslog_audit import parse_record
 from monitor.domain.models import utc_now
 from monitor.workers.collector_worker import enrich_event, record_failure
 from monitor.workers import collector_worker, vpn_worker
@@ -144,6 +145,7 @@ def collect_once(settings, db, rules, playbooks, playbook_version, geo, intel, l
     from monitor.common.errors import IgnoredLog
     processed = 0
     with db.connect() as conn:
+        overrides = input_settings(conn)
         devices = [dict(row) for row in conn.execute(
             "SELECT * FROM discovered_devices WHERE status IN ('observing','active') AND parser IS NOT NULL AND "
             + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY)]  # nosec B608 # Fixed discovery predicates.
@@ -160,9 +162,10 @@ def collect_once(settings, db, rules, playbooks, playbook_version, geo, intel, l
             service = EventService(db, rules, settings.section("policy").get("local_region", ""),
                                    playbooks, playbook_version, observation_only=device["status"] != "active")
             last_checkpoint = None
+            batch_audit = {}
             for record in source.poll(int(discovery.get("batch_size", 200))):
                 try:
-                    event = parser.parse(record.data, device_id)
+                    event = parse_record(parser, record, device_id, batch_audit, db, geo, settings, overrides)
                     location, threat = enrich_event(event, geo, intel, logger)
                     service.submit(event, location, threat)
                     processed += 1
@@ -181,6 +184,8 @@ def collect_once(settings, db, rules, playbooks, playbook_version, geo, intel, l
                         break
                 last_checkpoint = record.checkpoint
             if last_checkpoint:
+                if batch_audit:
+                    last_checkpoint["audit_counts"] = batch_audit
                 source.commit(last_checkpoint)
         except Exception:
             # One busy or malformed source must not prevent other newly

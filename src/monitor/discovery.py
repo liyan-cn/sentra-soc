@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from monitor.parsers import get_parser
+from monitor.parsers.mixed import decode_log
 from monitor.common.errors import IgnoredLog
 
 
@@ -49,10 +50,18 @@ class Fingerprint:
 def signature_score(parser: str, line: str) -> float:
     text = line.casefold()
     if parser == "huawei_waf":
+        from monitor.parsers.mixed import HW_TAG, HW_ATTACK, HUAWEI_TYPES
+        if HW_ATTACK.search(line[:512]):
+            return 1.0
+        marker = HW_TAG.search(line[:512])
+        if marker and marker[2].upper() in HUAWEI_TYPES and marker[1].upper() in ("SECLOG","POLICY","SSLVPN","SHELL"):
+            return 0.9
         return 1.0 if any(tag in text for tag in ("ips/4/detect", "assoc/4/attack")) and "srcip=" in text else 0.0
     if parser == "huawei_ips":
         return 1.0 if "ips/4/detect" in text and "srcip=" in text and "dstip=" in text else 0.0
     if parser == "dptech_waf":
+        if "%%waf/audit" in text:
+            return 0.91
         if "%%waf/webattack" in text:
             return 1.0
         return 0.92 if "log-type:basic-attack" in text and "event:alert" in text else 0.0
@@ -101,7 +110,9 @@ def fingerprint(lines: list[str], device_id: str = "discovery") -> Fingerprint:
                 parsed.append(event)
                 fields = (event.src_ip, event.dst_ip, event.category, event.occurred_at)
                 completeness.append(sum(value not in (None, "", "Unknown") for value in fields) / len(fields))
-            except IgnoredLog:
+            except IgnoredLog as exc:
+                if getattr(exc, "kind", "") == "other":
+                    continue
                 # Normal allow/permit telemetry is successfully recognized and
                 # contributes to parser quality, but never becomes an attack.
                 parsed.append(None)
@@ -151,7 +162,7 @@ def tail_samples(directory: Path, limit: int = 300, max_bytes: int = 2_000_000) 
             stream.seek(max(0, path.stat().st_size - size))
             data = stream.read(size)
         remaining -= len(data)
-        decoded = data.decode("utf-8", errors="replace").splitlines()
+        decoded = [decode_log(raw) for raw in data.splitlines()]
         if path.stat().st_size > size and decoded:
             decoded = decoded[1:]
         lines.extend(reversed(decoded))

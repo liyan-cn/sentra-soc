@@ -42,6 +42,9 @@ def test_database_upload_validates_before_replacement_and_daily_cache_avoids_api
     calls = []
 
     class Response:
+        status_code = 200
+        headers = {}
+
         def raise_for_status(self):
             pass
 

@@ -164,3 +164,16 @@ def test_host_worker_starts_and_reaches_first_heartbeat(tmp_path, monkeypatch):
     host_worker.run()
     with db.connect() as conn:
         assert conn.execute("SELECT status FROM service_heartbeats WHERE service='host-worker'").fetchone()[0] == "ok"
+
+def test_current_target_preserves_edits_during_probe():
+    import sqlite3
+    from monitor.workers.host_worker import current_target
+    with sqlite3.connect(':memory:') as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""CREATE TABLE soc_assets(id,ip,source,name,asset_type,site,attributes_json);
+            INSERT INTO soc_assets VALUES('a','10.0.0.1','host-monitor','new','virtual','97','{}');""")
+        stale = {'ip':'10.0.0.1','_asset_id':'a','name':'old','kind':'server'}
+        updated = current_target(conn, stale)
+        assert (updated['name'],updated['kind']) == ('new','virtual')
+        conn.execute('DELETE FROM soc_assets')
+        assert current_target(conn, stale) is None

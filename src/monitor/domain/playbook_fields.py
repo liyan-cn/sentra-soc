@@ -10,7 +10,7 @@ from datetime import datetime
 from monitor.common.errors import ConfigError
 
 
-LOG_TRIGGERS = {"event_received", "alert_created", "review_created", "whitelist_alert_created"}
+LOG_TRIGGERS = {"event_block", "event_received", "alert_created", "review_created", "whitelist_alert_created", "internal_whitelist_alert"}
 OPERATORS = {
     "text": ("eq", "in", "contains", "starts_with", "exists"),
     "ip": ("eq", "in", "cidr", "exists"),

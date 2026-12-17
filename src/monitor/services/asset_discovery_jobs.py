@@ -88,8 +88,7 @@ class DiscoveryJobs:
                     for future in concurrent.futures.as_completed(futures):
                         ip=futures[future];r=future.result();progress+=1
                         if r['online']:
-                            tcp=r.get('tcp',{})
-                            online.append({'ip':ip,'os_guess':'Windows' if tcp.get('3389') else 'Linux' if tcp.get('22') else '未知','detail':r['detail']})
+                            online.append(discovered_asset(ip,r))
                         if progress%8==0 or progress==len(hosts):self.update(job_id,progress=progress)
                 result={'network':body['network'],'scanned':len(hosts),'online':len(online),'assets':online,'scan_complete':True}
                 self.update(job_id,result_json=json.dumps(result))
@@ -103,3 +102,18 @@ class DiscoveryJobs:
         except Exception as exc:
             try:self.update(job_id,status='save_failed' if complete else 'failed',error=str(exc)[:300])
             except Exception:pass  # stale tasks become interrupted, never reported as successful  # Intentional fail-open parsing/enrichment or best-effort failure-state persistence.  # nosec B110
+
+
+def discovered_asset(ip, result):
+    """Record a tentative inventory class from existing reachability evidence."""
+    ttl = (result.get("icmp") or {}).get("ttl")
+    tcp = result.get("tcp") or {}
+    network = ttl is not None and 240 <= ttl <= 255 and not tcp.get("3389")
+    kind = "network" if network else "server"
+    guess = "未知"
+    if not network:
+        if tcp.get("3389") or (ttl and 112 <= ttl <= 128):
+            guess = "Windows"
+        elif tcp.get("22") or (ttl and 48 <= ttl <= 64):
+            guess = "Linux"
+    return {"ip":ip, "ttl":ttl, "asset_type":kind, "os_guess":guess, "detail":result["detail"]}

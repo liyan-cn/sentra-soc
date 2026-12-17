@@ -47,7 +47,7 @@ def test_qianxin_generic_fingerprint_requires_manual_confirmation():
 def test_h3c_native_permit_traffic_is_recognized_but_not_an_attack():
     line = ("Aug 11 17:42:54 2026 H3C %%10FILTER/6/FILTER_ZONE_IPV4_EXECUTION: "
             "SrcZoneName(5)=Untrust;DstZoneName(5)=Trust;Type(5)=ACL;"
-            "SrcIPAddr(5)=36.129.47.145;DstIPAddr(5)=192.168.1.253;Event(5)=Permit;")
+            "SrcIPAddr(5)=192.0.2.145;DstIPAddr(5)=192.168.1.253;Event(5)=Permit;")
     result = fingerprint([line, line, line])
     assert result.parser == "h3c_security"
     assert result.parse_success_rate == 1.0

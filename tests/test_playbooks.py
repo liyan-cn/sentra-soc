@@ -206,3 +206,107 @@ def test_reject_malformed_log_conditions(field, op, value):
     definition["match"] = {"filters": [{"field": field, "op": op, "value": value}]}
     with pytest.raises(ConfigError, match="第 1 条日志条件无效"):
         PlaybookLoader._validate([definition])
+
+def test_pair_playbook(tmp_path):
+    db = Database(tmp_path / "pair.db")
+    db.initialize()
+    rule = {"id":"close-whitelisted-source-alert","name":"内网／保留地址与有效白名单双向访问自动关闭","enabled":True,"priority":100,"trigger":"internal_whitelist_alert","match":{},"actions":[{"type":"close_alert","reason":"一端为内网或保留地址，另一端命中有效白名单"}]}
+    worker = EventService(db, {"defaults": {"warn_threshold": 500, "block_threshold": 600}}, playbooks=[rule])
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO whitelist_entries(network,reason,created_at) VALUES(?,?,?)",
+                     ("8.8.8.8/32", "trusted", datetime.now(timezone.utc).isoformat()))
+    for i, (src, dst, expected) in enumerate([
+        ("10.1.1.1", "8.8.8.8", "closed"), ("8.8.8.8", "10.1.1.1", "closed"),
+        ("8.8.8.8", "1.1.1.1", "open"), ("8.8.8.8", None, "open")]):
+        item = event(category=str(i))
+        item.src_ip, item.dst_ip = src, dst
+        worker.submit(item)
+        with db.connect() as conn:
+            assert conn.execute("SELECT status FROM soc_alerts WHERE event_id=?", (item.id,)).fetchone()[0] == expected
+
+
+def direct_block():
+    return {"id":"block-test","enabled":True,"trigger":"event_block",
+            "match":{"count_gte":2,"exclude_cities":["成都","Chengdu"]},
+            "actions":[{"type":"BLOCK","duration_minutes":1440,"reason":"high volume"}]}
+
+
+def test_web_block_threshold_and_dedup(tmp_path):
+    import json
+    db = Database(tmp_path / "direct.db")
+    db.initialize()
+    rule = direct_block()
+    PlaybookLoader._validate([rule])
+    svc = EventService(db, {}, playbooks=[rule])
+    for i in range(3):
+        e = event(str(i))
+        e.src_ip = "8.8.4.4"
+        d = svc.submit(e, "中国/广东/广州")
+        assert d.decision == (DecisionType.OBSERVE if i == 0 else DecisionType.BLOCK)
+    with db.connect() as conn:
+        tasks = conn.execute("SELECT payload_json FROM action_outbox WHERE action_type='BLOCK'").fetchall()
+        assert len(tasks) == 1
+        assert json.loads(tasks[0][0])["minutes"] == 1440
+        assert conn.execute("SELECT count(*) FROM playbook_executions WHERE action_type='BLOCK'").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("ip,location", [("10.1.2.3","中国/广东/广州"),("8.8.4.4","中国/四川/成都市"),
+    ("8.8.4.4","China/Sichuan/CHENGDU"),("8.8.4.4","UNKNOWN"),("8.8.4.4","中国/四川")])
+def test_direct_exclusions(ip,location):
+    e = event()
+    e.src_ip = ip
+    assert not PlaybookEngine([direct_block()]).match_event(e,PlaybookContext("OBSERVE",200,location),"event_block")
+
+
+def test_block_invalid_config():
+    for n in (0,True,525601,"60"):
+        rule = direct_block()
+        rule["actions"][0]["duration_minutes"] = n
+        with pytest.raises(ConfigError):
+            PlaybookLoader._validate([rule])
+
+
+def test_rolling_180_seconds_block(tmp_path):
+    from datetime import timedelta
+    from monitor.repositories.event_repository import EventRepository
+    db = Database(tmp_path / "rolling.db")
+    db.initialize()
+    rule = direct_block()
+    rule["match"].update(window_seconds=180, count_gte=500)
+    rule["actions"][0]["description"] = "SOC_AUTO_180s_500"
+    PlaybookLoader._validate([rule])
+    svc = EventService(db, {"defaults":{"window_seconds":300,"block_threshold":30,"playbook_only":True}}, playbooks=[rule])
+    now = datetime.now(timezone.utc)
+    def sample(i, age, source="DPTECH_WAF"):
+        return SecurityEvent(source,"test","attack",now-timedelta(seconds=age),"8.8.4.4",raw_line=str(i))
+    with db.transaction() as conn:
+        for i in range(498):
+            EventRepository.insert(conn,sample(i,179))
+        EventRepository.insert(conn,sample(501,180))
+        EventRepository.insert(conn,sample(502,-1))
+        EventRepository.insert(conn,sample(503,1,"OTHER"))
+    assert svc.submit(sample(499,0),"中国/广东/广州").decision == DecisionType.MANUAL_REVIEW
+    result = svc.submit(sample(500,0),"中国/广东/广州")
+    assert result.decision == DecisionType.BLOCK and result.window_count == 500
+    with db.connect() as conn:
+        tasks = conn.execute("select payload_json from action_outbox where action_type='BLOCK'").fetchall()
+        assert len(tasks) == 1 and 'SOC_AUTO_180s_500' in tasks[0][0]
+    for bad in (0, -1, True, 86401, "180"):
+        rule["match"]["window_seconds"] = bad
+        with pytest.raises(ConfigError):
+            PlaybookLoader._validate([rule])
+
+
+def test_playbook_only_guard_and_remarks(tmp_path):
+    db = Database(tmp_path / "old.db")
+    db.initialize()
+    for i, policies in enumerate([[],[{"id":"legacy","decision":"BLOCK"}]]):
+        svc = EventService(db, {"defaults":{"playbook_only":True,"block_threshold":1},"policies":policies})
+        ev = event(str(i))
+        ev.src_ip = "8.8.4.4"
+        assert svc.submit(ev,"中国/广东/广州").decision != DecisionType.BLOCK
+    for text in ["", "A"*64,"bad;value","bad name",True,"中文"]:
+        rule = direct_block()
+        rule["actions"][0]["description"]=text
+        with pytest.raises(ConfigError):
+            PlaybookLoader._validate([rule])

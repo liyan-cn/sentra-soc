@@ -1,12 +1,28 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import ipaddress
 import re
 import time
 from datetime import datetime, timedelta
 
 from monitor.common.errors import ExternalServiceError
+
+
+_PROMPT = re.compile(r"(?:^|\n)[ \t]*(?:HRP_[MS][ \t]*)?(?:<[^<>\r\n]+>|\[[^\[\]\r\n]+\])[ \t\n]*\Z")
+_ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_PAGER = re.compile(r"-{2,}[ \t]*More[ \t]*-{2,}", re.IGNORECASE)
+_LIST_HEADER = re.compile(r"^[ \t]*IP\s*/\s*port\s*/\s*protocol\b[^\r\n]*$", re.IGNORECASE | re.MULTILINE)
+_LIST_TOTAL = re.compile(r"^[ \t]*(?:Total|Current[ \t]+Total[ \t]+Number)[ \t]*[:：][ \t]*(\d+)\b",
+                         re.IGNORECASE | re.MULTILINE)
+
+
+def _clean_output(output):
+    output = _ANSI_CSI.sub("", _ANSI_OSC.sub("", output)).replace("\x00", "").replace("\x07", "")
+    output = re.sub(r"-{2,}[ \t]*More[ \t]*-{2,}[\x08 \t]*", "", output, flags=re.IGNORECASE)
+    return output.replace("\r\n", "\n").replace("\r", "\n")
 
 
 class HuaweiFirewallClient:
@@ -45,11 +61,26 @@ class HuaweiFirewallClient:
         return self._verified_list_output(output, list_type)
 
     def _verified_list_output(self, output, list_type):
-        rows = self.parse_list_output(output, list_type)
-        count = re.search(r"(?mi)^\s*Total\s*[:：]\s*(\d+)\b", output)
-        if count is None or int(count[1]) != len(rows):
-            raise ExternalServiceError("设备返回的名单条数与解析结果不一致，无法核实名单")
-        return rows
+        output = _clean_output(output)
+        count = _LIST_TOTAL.search(output)
+        if count is not None:
+            rows = self.parse_list_output(output, list_type)
+            if int(count[1]) != len(rows):
+                raise ExternalServiceError(f"设备报告 {count[1]} 条，Monitor 仅解析到 {len(rows)} 条，无法确认回读完整")
+            return rows
+        header, prompt = _LIST_HEADER.search(output), _PROMPT.search(output)
+        if not header or not prompt or header.end() > prompt.start():
+            raise ExternalServiceError("名单没有总数，且缺少可校验的表头或结束提示，未确认回读完整")
+        lines = [line.strip() for line in output[header.end():prompt.start()].splitlines()
+                 if line.strip() and not re.fullmatch(r"[-= ]+", line.strip())]
+        rows = self.parse_list_output("\n".join(lines), list_type)
+        if rows and len(lines) == len(rows):
+            return rows
+        if not rows and len(lines) == 1 and re.fullmatch(
+            r"(?:Info:\s*)?No\s+(?:(?:blacklist|whitelist)\s+)?(?:items?|entries)\.?", lines[0], re.I,
+        ):
+            return []
+        raise ExternalServiceError("名单没有总数，且含无法完整解析的表项，未确认回读完整")
 
     def write_list_item(self, list_type: str, ip: str, *, remove=False, minutes=None, description=""):
         if list_type not in {"blacklist", "whitelist"}:
@@ -130,7 +161,7 @@ class HuaweiFirewallClient:
             client.connect(self.config["host"], port=int(self.config.get("port", 22)),
                            username=self.config["username"], password=self.password,
                            timeout=10, allow_agent=False, look_for_keys=False)
-            channel = client.invoke_shell()
+            channel = client.invoke_shell(width=240, height=1000)
             command_timeout = max(1.0, min(float(self.config.get("command_timeout_seconds", 10)), 60.0))
             time.sleep(0.2)
             while channel.recv_ready():
@@ -139,23 +170,35 @@ class HuaweiFirewallClient:
             for command in commands:
                 channel.send(command + "\n")
                 output = ""
-                deadline = time.monotonic() + command_timeout
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                pages_advanced = 0
+                is_list = command.startswith(("display firewall blacklist item", "display firewall whitelist item"))
+                deadline = time.monotonic() + (max(15.0, command_timeout) if is_list else command_timeout)
                 last_data = time.monotonic()
                 while time.monotonic() < deadline:
                     if channel.recv_ready():
-                        chunk = channel.recv(8192).decode("utf-8", errors="replace")
-                        output += chunk
-                        if "More" in chunk:
+                        chunk = channel.recv(8192)
+                        if not chunk:
+                            break
+                        output += decoder.decode(chunk)
+                        page_count = len(_PAGER.findall(_ANSI_CSI.sub("", output)))
+                        if page_count > pages_advanced:
                             channel.send(" ")
+                            pages_advanced = page_count
                         last_data = time.monotonic()
                         continue
-                    if output and time.monotonic() - last_data >= 0.25:
+                    if _PROMPT.search(_clean_output(output)):
+                        break
+                    if not is_list and output and time.monotonic() - last_data >= 0.25:
                         break
                     time.sleep(0.05)
                 if not output:
                     raise ExternalServiceError("firewall command timed out without response")
                 if self._failed(output):
                     raise ExternalServiceError("firewall command failed")
+                output = _clean_output(output)
+                if is_list and not _PROMPT.search(output):
+                    raise ExternalServiceError("读取防火墙名单超时，设备未返回结束提示")
                 outputs.append(output)
             return outputs
         finally:

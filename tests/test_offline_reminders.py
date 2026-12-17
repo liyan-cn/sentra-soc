@@ -198,7 +198,7 @@ def test_vmware_recovery_is_bound_to_the_asset_and_current_outage(tmp_path, monk
     asset_path = f"/api/v1/assets/{asset_id}"
     path = asset_path + "/vmware-recovery"
     assert client.get(path, headers=headers).json["data"] == {
-        "enabled": False, "ready": True, "bound": False, "trigger": None, "last_run": None}
+        "enabled": False, "ready": True, "hard_fallback": False, "bound": False, "trigger": None, "last_run": None}
     assert client.put(path, headers=headers, json={"enabled": True}).status_code == 200
     assert client.get(path, headers=headers).json["data"]["bound"]
     rule = asset_path + "/offline-reminder-rule"
@@ -229,7 +229,24 @@ def test_vmware_recovery_is_bound_to_the_asset_and_current_outage(tmp_path, monk
     assert vmware_recovery.recovery_command(db, settings, payload) is None
 
 
-def test_vmware_winrm_uses_certificate_validation_and_soft_reset(monkeypatch):
+def test_vmware_timeout_is_inconclusive_and_does_not_retry(monkeypatch):
+    import pytest
+    from monitor.services import vmware_recovery as vm
+
+    calls = []
+    def timeout(args, **kwargs):
+        calls.append(kwargs["timeout"])
+        raise vm.subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    monkeypatch.setattr(vm.subprocess, "run", timeout)
+    with pytest.raises(RuntimeError) as exc:
+        vm.execute_vmware({})
+    assert calls == [45]
+    assert str(exc.value) == vm.VMWARE_COMMAND_ERRORS["TIMEOUT"]
+    assert "45 秒" in str(exc.value) and "结果未知" in str(exc.value)
+
+
+def test_vmware_winrm_uses_certificate_validation_and_explicit_reset_mode(monkeypatch):
     import sys
     from types import SimpleNamespace
 
@@ -243,8 +260,20 @@ def test_vmware_winrm_uses_certificate_validation_and_soft_reset(monkeypatch):
 
         def run_ps(script):
             assert "$vmx = 'D:\\VMs\\Owner''s VM.vmx'" in script
-            assert "reset $vmx soft" in script
+            assert "-T ws list" in script
+            if "'VERIFIED'" in script:
+                assert "reset $vmx" not in script and "start $vmx" not in script
+                return SimpleNamespace(status_code=0, std_out=b"VERIFIED\r\n")
+            assert "Where-Object { [string]::Equals" in script
+            assert "Get-CimInstance Win32_Process" in script
+            if "reset $vmx hard" in script:
+                assert "$state -ne 'running'" in script and "start $vmx" not in script
+                assert "'HARD_RESET_OK'" in script
+                return SimpleNamespace(status_code=0, std_out=b"HARD_RESET_OK\r\n")
+            assert "if ($state -eq 'running')" in script
+            assert "if ((Get-VMXState) -eq 'running') { 'START_OK'" in script
             assert "start $vmx nogui" in script
+            assert "reset $vmx soft" in script
             return SimpleNamespace(status_code=0, std_out=b"RESET_OK\r\n")
 
         return SimpleNamespace(run_ps=run_ps)
@@ -255,6 +284,8 @@ def test_vmware_winrm_uses_certificate_validation_and_soft_reset(monkeypatch):
               "password_env": "TEST_VMWARE_PASSWORD", "ca_bundle": "/etc/monitor3/vmware-ca.pem",
               "vmrun": r"C:\VMware\vmrun.exe", "vmx": r"D:\VMs\Owner's VM.vmx"}
     assert _remote_restart(target) == "RESET_OK"
+    assert _remote_restart(target, hard_reset=True) == "HARD_RESET_OK"
+    assert _remote_restart(target, verify_only=True, hard_reset=True) == "VERIFIED"
 
 
 def test_vmware_web_configuration_keeps_credentials_private_and_requires_enable(tmp_path, monkeypatch):
@@ -262,7 +293,7 @@ def test_vmware_web_configuration_keeps_credentials_private_and_requires_enable(
     from cryptography.hazmat.primitives.asymmetric import ed25519
     from cryptography.hazmat.primitives.serialization import Encoding
 
-    from monitor.services.vmware_recovery import WEB_RECORD_PREFIX, read_web_target
+    from monitor.services.vmware_recovery import WEB_DRAFT_PREFIX, WEB_RECORD_PREFIX, read_web_target
 
     db = Database(tmp_path / "web-vmware.db")
     db.initialize()
@@ -285,9 +316,27 @@ def test_vmware_web_configuration_keeps_credentials_private_and_requires_enable(
                "ca_pem": certificate.public_bytes(Encoding.PEM).decode()}
     path = "/api/v1/assets/vm-web/vmware-recovery"
     config = path + "/config"
+    draft_path = config + "/draft"
+    partial = {**payload, "ca_pem": "-----BEGIN CERTIFICATE-----", "monitor_ip": "192.168.5.2",
+               "admin_compatibility": True}
+    assert client.put(draft_path, base_url="http://monitor.example.test", headers=headers, json=partial).status_code == 403
+    assert client.put(draft_path, headers=headers, json=partial).status_code == 200
+    draft = client.get(config, headers=headers).json["data"]["draft"]
+    assert draft["username"] == "vm-account" and draft["has_password"]
+    assert draft["ca_pem"] == partial["ca_pem"] and draft["admin_compatibility"]
+    assert "password" not in draft and "example-password" not in str(draft)
+    assert client.get(config, base_url="http://monitor.example.test", headers=headers).json["data"]["draft"] is None
+    assert not client.get(path, headers=headers).json["data"]["ready"]
+    with db.connect() as conn:
+        assert read_web_target(conn, settings, "vm-web") is None
+        assert "example-password" not in conn.execute("SELECT value_json FROM runtime_settings WHERE name=?",
+                                                      (WEB_DRAFT_PREFIX + "vm-web",)).fetchone()[0]
+    assert client.put(config, headers=headers, json={**partial, "password": "", "use_draft": True}).status_code == 400
+    assert client.get(config, headers=headers).json["data"]["draft"]
     assert client.put(config, base_url="http://monitor.example.test", headers=headers, json=payload).status_code == 403
-    assert client.put(config, headers=headers, json=payload).status_code == 200
+    assert client.put(config, headers=headers, json={**payload, "password": "", "use_draft": True}).status_code == 200
     result = client.get(config, headers=headers)
+    assert result.json["data"]["draft"] is None
     assert result.json["data"]["has_password"] and result.json["data"]["has_certificate"]
     assert "example-password" not in result.get_data(as_text=True)
     assert "BEGIN CERTIFICATE" not in result.get_data(as_text=True)
@@ -299,9 +348,16 @@ def test_vmware_web_configuration_keeps_credentials_private_and_requires_enable(
     assert not client.get(path, headers=headers).json["data"]["enabled"]
     assert client.put(path, headers=headers, json={"enabled": True}).status_code == 200
     assert client.get(path, headers=headers).json["data"]["bound"]
+    assert client.put(draft_path, headers=headers, json={"username": "other", "vmx": "unfinished"}).status_code == 200
+    assert not client.get(config, headers=headers).json["data"]["draft"]["has_password"]
+    assert client.get(path, headers=headers).json["data"]["enabled"]
+    assert client.delete(draft_path, headers=headers).status_code == 200
+    assert client.get(config, headers=headers).json["data"]["draft"] is None
     payload.update(vmx=r"D:\VMs\replacement.vmx", password="", ca_pem="")
     assert client.put(config, headers=headers, json=payload).status_code == 200
     assert not client.get(path, headers=headers).json["data"]["enabled"]
+    assert client.put(draft_path, headers=headers, json=partial).status_code == 200
     assert client.post("/api/v1/assets/batch-delete", headers=headers, json={"ids": ["vm-web"]}).status_code == 200
     with db.connect() as conn:
         assert read_web_target(conn, settings, "vm-web") is None
+        assert read_web_target(conn, settings, "vm-web", prefix=WEB_DRAFT_PREFIX) is None

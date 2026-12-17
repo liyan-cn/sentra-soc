@@ -9,7 +9,12 @@ class HuaweiActionProvider:
         self.client = HuaweiFirewallClient(config, password)
 
     def apply(self, payload: dict) -> ActionResult:
-        self.client.block(payload["ip"], int(payload["minutes"]), payload.get("category", "monitor3"))
+        if payload.get("category") == "MANUAL" or payload.get("block_rule"):
+            from monitor.services.firewall_lists import apply_change
+            rows = self.client.verified_items("blacklist")
+            apply_change(self.client, "blacklist", rows, "POST", payload)
+        else:
+            self.client.block(payload["ip"], int(payload["minutes"]), payload.get("category", "monitor3"))
         return ActionResult(True, "blocked")
 
     def revoke(self, payload: dict) -> ActionResult:

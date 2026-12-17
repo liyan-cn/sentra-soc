@@ -38,12 +38,25 @@ async function apiPayload(path,options={}){
       catch(error){if(controller.signal.aborted||error.name==='AbortError')throw error;if(attempt+1>=attempts)throw new Error('连接服务失败，请稍后重试');await new Promise(resolve=>setTimeout(resolve,250))}
     }
     const payload=await response.json().catch(error=>{if(controller.signal.aborted)throw error;return {}});
-    if(!response.ok){const e=new Error(payload.error?.message||`${response.status} request failed`);e.status=response.status;throw e}
+    if(!response.ok){
+      const message=response.status>=500&&!['DATABASE_BUSY','DATABASE_INTEGRITY'].includes(payload.error?.code)
+        ? '服务暂不可用（HTTP '+response.status+'）'+(payload.meta?.request_id?' · 请求编号 '+payload.meta.request_id:'')
+        : payload.error?.message;
+      const e=new Error(message||`${response.status} request failed`);e.status=response.status;throw e}
     return payload;
   }catch(error){if(timedOut)throw new Error(attempts===1?'请求超时，请刷新确认操作结果':'请求超时，请稍后刷新');throw error}
   finally{clearTimeout(timeout);parentSignal?.removeEventListener('abort',cancel)}
 }
 async function api(path,options={}){return (await apiPayload(path,options)).data}
+function sourceLocationLabel(value){
+  switch (value) {
+    case 'INTERNAL': return '内网／保留地址';
+    case 'NO_SOURCE_IP': return '日志缺少源 IP';
+    case 'INVALID_SOURCE_IP': return '源 IP 格式无效';
+    case 'UNKNOWN': return '归属地未知';
+    default: return value || '归属地未知';
+  }
+}
 function badge(v){const value=String(v||'--');const ok=['ok','ready','running','online','blocked','succeeded'].includes(value);const bad=['dead','error','offline','degraded'].includes(value);return `<span class="badge ${ok?'ok':bad?'bad':''}">${esc(value)}</span>`}
 const empty=(cols,msg='暂无数据')=>`<tr><td colspan="${cols}" class="empty">${msg}</td></tr>`;
 function show(message,error=false){const n=$('#notice');n.textContent=message;n.classList.toggle('error',error);n.classList.remove('hidden');setTimeout(()=>n.classList.add('hidden'),5000)}
@@ -51,7 +64,7 @@ const listState={};
 function listInfo(key){return listState[key]||(listState[key]={page:1,pageSize:25,filters:{}})}
 const optionHtml=items=>items.map(([value,label])=>`<option value="${esc(value)}">${esc(label)}</option>`).join('');
 function filterField(field){
-  if(field.type==='select')return `<label>${esc(field.label)}<select name="${esc(field.name)}"><option value="">全部</option>${optionHtml(field.options||[])}</select></label>`;
+  if(field.type==='select')return `<label>${esc(field.label)}<select name="${esc(field.name)}"><option value="">${esc(field.emptyLabel||"全部")}</option>${optionHtml(field.options||[])}</select></label>`;
   return `<label>${esc(field.label)}<input name="${esc(field.name)}" type="${field.type||'text'}" placeholder="${esc(field.placeholder||'')}"></label>`;
 }
 function ensureListControls(key, tbodySelector, filters=[]){
@@ -88,10 +101,10 @@ document.addEventListener('change',event=>{
   if(size){const info=listInfo(size.dataset.listSize);info.page=1;info.pageSize=Number(size.value);refresh().catch(error=>show(error.message,true))}
 });
 const eventFilters=[{name:'q',label:'关键字',placeholder:'IP / 来源 / 类型 / 设备'},{name:'src_ip',label:'源 IP'},{name:'dst_ip',label:'目的 IP'},{name:'source',label:'数据源'},{name:'category',label:'威胁类型'},{name:'severity',label:'等级',type:'select',options:[['low','low'],['medium','medium'],['high','high'],['critical','critical']]},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
-const reviewFilters=[{name:'q',label:'关键字',placeholder:'IP / 类型 / 原因'},{name:'src_ip',label:'攻击源 IP'},{name:'dst_ip',label:'攻击目标'},{name:'category',label:'类型'},{name:'status',label:'状态',type:'select',options:[['open','open'],['claimed','claimed'],['approved','approved'],['rejected','rejected']]},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
+const reviewFilters=[{name:'q',label:'关键字',placeholder:'IP / 类型 / 原因'},{name:'src_ip',label:'攻击源 IP'},{name:'dst_ip',label:'攻击目标'},{name:'category',label:'类型'},{name:'status',label:'状态',type:'select',emptyLabel:'待处理（含已认领）',options:[['open','待认领'],['claimed','已认领'],['missing','原事件缺失（历史待处理）'],['handled','已处理'],['approved','已批准'],['rejected','已拒绝'],['closed','已关闭'],['all','全部记录']]},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
 const listFilters=[{name:'q',label:'关键字',placeholder:'IP / 备注 / 来源'},{name:'ip',label:'IP / 网段'},{name:'direction',label:'方向',type:'select',options:[['src','源地址'],['dst','目的地址']]},{name:'source',label:'来源'},{name:'status',label:'状态'}];
 const serviceFilters=[{name:'q',label:'服务名'},{name:'status',label:'状态'}];
-const actionFilters=[{name:'q',label:'关键字',placeholder:'类型 / 错误 / 目标'},{name:'status',label:'状态',type:'select',options:[['dead','dead'],['pending','pending'],['retry','retry'],['running','running']]},{name:'action_type',label:'动作类型'},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
+const actionFilters=[{name:'q',label:'关键字',placeholder:'类型 / 错误 / 目标'},{name:'status',label:'状态',type:'select',emptyLabel:'失败待核对',options:[['dead','失败待核对'],['pending','排队中'],['retry','等待重试'],['running','执行中'],['cancelled','已取消'],['succeeded','执行完成']]},{name:'action_type',label:'动作类型'},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
 let overviewChartTotals = {};
 async function loadOverview(){
   if(state.overviewController)state.overviewController.abort();
@@ -117,7 +130,7 @@ function renderOverviewCharts(brain) {
   $('#categoryList').innerHTML=brain.categories.map(x=>`<div class="category-row"><span title="${esc(x.category)}">${esc(x.category)}</span><div class="category-meter"><i style="width:${x.events/maxCategory*100}%"></i></div><b>${esc(x.events)}</b></div>`).join('')||'<div class="empty">暂无威胁分布</div>';
   const trendRows=brain.hourly;
   const max=Math.max(1,...trendRows.map(x=>x.events));
-  $('#trend').innerHTML=trendRows.length?trendRows.slice(-24).map(x=>`<div class="bar-wrap"><span class="bar-value">${esc(x.events)}</span><div class="bar h${Math.max(1,Math.ceil(x.events/max*10))}"></div><span class="bar-label">${esc(x.hour?new Date(x.hour+':00:00Z').toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',hourCycle:'h23'}):(x.date||'').slice(-2))}</span></div>`).join(''):'<div class="empty">最近 24 小时暂无事件</div>';
+  $('#trend').innerHTML=trendRows.length?trendRows.slice(-24).map(x=>`<div class="bar-wrap"><span class="bar-value">${esc(x.events)}</span><div class="bar h${Math.max(1,Math.ceil(x.events/max*10))}"></div><span class="bar-label">${esc(x.hour?String((new Date(x.hour+':00:00Z').getUTCHours()+8)%24).padStart(2,'0'):(x.date||'').slice(-2))}<br>时</span></div>`).join(''):'<div class="empty">最近 24 小时暂无事件</div>';
   renderGeo(brain.geography);
 }
 function renderOverviewSummary(brain) {
@@ -156,7 +169,7 @@ function renderVpn(rows) {
   $('#vpnSummary').textContent = `${rows.length} 近期活跃会话`;
   $('#vpnMonitor').innerHTML = rows.map(row => {
     const login = ['login','audit+activity'].includes(row.session_origin)
-      ? '登录 ' + fmt(row.login_at) : '登录时间未上报';
+      ? '登录 ' + fmt(row.login_at) : '登录时间未上报 · 首次活动 '+fmt(row.login_at);
     const location = row.client_ip && row.location && !['UNKNOWN','INTERNAL'].includes(row.location)
       ? '归属地 ' + row.location : row.client_ip ? '归属地暂不可用' : '公网地址未上报';
     return `<div class="monitor-item vpn-session"><i class="service-dot ok"></i><div>
@@ -167,24 +180,53 @@ function renderVpn(rows) {
       <span class="session-time">最近活动 ${fmt(row.last_seen_at || row.login_at)}</span></div>`;
   }).join('');
 }
-async function loadEvents(){ensureListControls('events','#eventRows',eventFilters);const rows=await listApi('events','/api/v1/events');$('#eventRows').innerHTML=rows.length?rows.map(x=>`<tr><td>${fmt(x.occurred_at)}</td><td>${esc(x.src_ip)}</td><td>${esc(x.source_location||'未知')}</td><td>${esc(x.dst_ip||'--')}</td><td>${esc(x.source)}</td><td>${esc(x.category)}</td><td>${badge(x.severity)}</td><td>${esc(x.device_id)}</td></tr>`).join(''):empty(8)}
-async function loadReviews(){ensureListControls('reviews','#reviewRows',reviewFilters);const rows=await listApi('reviews','/api/v1/reviews');$('#reviewRows').innerHTML=rows.length?rows.map(x=>`<tr><td>${esc(x.attack_source_ip||x.ip)}</td><td>${esc(x.location||'未知')}</td><td>${esc(x.target_ip||'--')}</td><td>${esc(x.category)}</td><td>${esc(x.count)}</td><td>${esc(x.reason).slice(0,50)}</td><td>${badge(x.status)}</td><td><div class="row-actions"><button data-review="${esc(x.id)}" data-op="approve">批准</button><button class="danger" data-review="${esc(x.id)}" data-op="reject">拒绝</button></div></td></tr>`).join(''):empty(9)}
+async function loadEvents(){ensureListControls('events','#eventRows',eventFilters);const rows=await listApi('events','/api/v1/events');$('#eventRows').innerHTML=rows.length?rows.map(x=>`<tr><td>${fmt(x.occurred_at)}</td><td>${esc(x.src_ip)}</td><td>${esc(sourceLocationLabel(x.source_location))}</td><td>${esc(x.dst_ip||'--')}</td><td>${esc(x.source)}</td><td>${esc(x.category)}</td><td>${badge(x.severity)}</td><td>${esc(x.device_id)}</td></tr>`).join(''):empty(8)}
+async function loadReviews(){ensureListControls('reviews','#reviewRows',reviewFilters);const rows=await listApi('reviews','/api/v1/reviews',{},{status:'pending'});if(!rows.length&&listInfo('reviews').page>1){listInfo('reviews').page--;return loadReviews()}$('#reviewRows').innerHTML=rows.length?rows.map(x=>`<tr><td>${x.evidence_missing?'原事件缺失':fmt(x.event_time)}</td><td>${esc(x.attack_source_ip||x.ip)}</td><td>${esc(x.location||'未知')}</td><td>${esc(x.target_ip||'--')}</td><td>${esc(x.category)}</td><td>${esc(x.count)}</td><td>${esc(x.reason==='location unknown or warning threshold reached'?'归属地未知或达到预警阈值':x.reason||'--')}</td><td>${badge(({open:'待认领',claimed:'已认领',approved:'已批准',rejected:'已拒绝',closed:'已关闭',auto_closed:'自动关闭'})[x.status]||x.status)}</td><td>${x.evidence_missing?'仅供追溯':!x.closed_at&&['open','claimed'].includes(x.status)?`<div class="row-actions"><button data-review="${esc(x.id)}" data-op="approve">批准</button><button class="danger" data-review="${esc(x.id)}" data-op="reject">拒绝</button></div>`:'已处理'}</td></tr>`).join(''):empty(10)}
 function blacklistOperation(row) {
   if (row.origin === 'firewall') return '设备只读';
   if (row.can_delete_local) return `<button class="danger" data-delete-black="${esc(row.id)}" data-address="${esc(row.ip)}">删除本地</button>`;
   if (row.desired_state === 'blocked') return `<button class="danger" data-unblock="${esc(row.id)}">申请解封</button>`;
   return '待核对';
 }
+$('#clearExpiredBlack').addEventListener('click', async event => {
+  const button = event.currentTarget, feedback = $('#expiredFeedback');
+  if (button.disabled || !requireToken()) return;
+  button.disabled = true;
+  const endpoint = '/api/v1/blacklist/expired/';
+  feedback.textContent = '正在核对过期记录…';
+  try {
+    const preview = await api(endpoint + 'preview', {cache:'no-store'});
+    if (!preview.count) {
+      feedback.textContent = '没有可清理的本地过期记录';
+      return;
+    }
+    if (!confirm(`确认删除全部 ${preview.count} 条已过期且未下发的本地黑名单，并撤销 ${preview.actions} 个关联待执行任务？包括其他分页和筛选外记录。不会解封或修改防火墙名单。`)) {
+      feedback.textContent = '已取消，名单未变更';
+      return;
+    }
+    feedback.textContent = '正在清理…';
+    const result = await api(endpoint+'cleanup', {method:'POST',body:JSON.stringify({snapshot:preview.snapshot})});
+    const message = `已删除 ${result.deleted} 条过期记录，撤销 ${result.cancelled_actions} 个待执行任务`;
+    feedback.textContent = message;
+    show(message);
+    listInfo('blacklist').page = 1;
+    const updates = await Promise.allSettled([loadBlacklist(),loadFirewallSyncTarget()]);
+    if (updates.some(x=>x.status==='rejected')) feedback.textContent = message+'，请刷新查看最新名单';
+  } catch (error) {
+    feedback.textContent = error.message;
+    show(error.message,true);
+  } finally { button.disabled = false; }
+});
 async function loadBlacklist() {
   ensureListControls('blacklist','#blacklistRows',listFilters);
   const rows = await listApi('blacklist','/api/v1/blacklist');
   $('#blacklistRows').innerHTML = rows.length ? rows.map(row => {
     const location = {INTERNAL:'内网 / 保留地址',UNKNOWN:'归属地未知'}[row.location] || row.location || '待查询';
-    const status = row.can_delete_local && row.desired_state === 'pending_block' ? '本地待下发' :
+    const status = row.desired_state === 'pending_block' ? (row.dispatch_hint || '本地待下发') :
       row.origin === 'firewall' ? '设备已记录' : row.actual_state;
     return `<tr><td>${esc(row.ip)}</td><td>${esc(location)}</td><td>${row.direction==='dst'?'目的地址':'源地址'}</td>
-      <td>${esc(row.description||row.category||'--')}</td><td>${badge(status)}</td>
-      <td>${esc(row.age_time||fmt(row.desired_expires_at))}</td><td>${fmt(row.inserted_at||row.first_seen_at)}</td>
+      <td>${esc(row.description||(row.origin==='firewall'?'--':row.category==='MANUAL'?'人工封禁':row.category||'--'))}</td><td>${badge(status)}</td>
+      <td>${esc(row.age_time==='Permanent'?'永久':row.age_time?row.age_time+' 分钟':fmt(row.desired_expires_at))}</td><td>${fmt(row.inserted_at||row.first_seen_at)}</td>
       <td>${esc(row.hit_count||0)}</td><td>${row.origin==='firewall'?'防火墙同步':esc('本地 · '+row.source)}</td>
       <td>${blacklistOperation(row)}</td></tr>`;
   }).join('') : empty(10);
@@ -203,14 +245,63 @@ async function loadWhitelist() {
   }).join('') : empty(9);
 }
 async function loadLists(){await Promise.all([loadBlacklist(),loadWhitelist(),loadFirewallSyncTarget().catch(()=>{})])}
-async function loadOperations(){ensureListControls('services','#serviceRows',serviceFilters);const rows=await listApi('services','/api/v1/services');$('#serviceRows').innerHTML=rows.length?rows.map(x=>`<tr><td>${esc(x.service)}</td><td>${badge(x.status)}</td><td>${esc(x.instance_id)}</td><td>${fmt(x.updated_at)}</td></tr>`).join(''):empty(4);if(!state.token){$('#deadRows').innerHTML=empty(4,'设置访问令牌后查看');return}ensureListControls('actions','#deadRows',actionFilters);const dead=await listApi('actions','/api/v1/actions',{},listInfo('actions').filters.status?{}:{status:'dead'});$('#deadRows').innerHTML=dead.length?dead.map(x=>`<tr><td>${esc(x.action_type)}</td><td>${esc(x.last_error||'--').slice(0,40)}</td><td>${x.attempts}/${x.max_attempts}</td><td><button data-retry="${esc(x.id)}">重试</button></td></tr>`).join(''):empty(4)}
+function actionOperation(action) {
+  if (action.action_type === 'VMWARE_RESTART') {
+    if (action.asset_probe_status === 'online') return '<span class="badge ok">已在线</span>';
+    if (action.asset_probe_status === 'offline') return '离线 · 请到 VMware 恢复核对';
+    return '探测状态待核对';
+  }
+  if (action.status === 'dead') return `<button data-retry="${esc(action.id)}">重试</button>`;
+  return '—';
+}
+const opsNoticeLabels={succeeded:'发送成功',suppressed:'重复抑制',no_channel:'无启用渠道',dead:'发送失败',pending:'等待发送',retry:'等待重试',running:'正在发送',cancelled:'已取消',unknown:'未查到发送记录'};
+function renderOps(d){
+ const a=d.asset_counts,n=d.notice_counts,b=d.blacklist,q=d.queue,m=d.maintenance;
+ const amount=k=>q[k]?.total||0;
+ const stamp=v=>v?fmt(v):'暂无记录';
+ const task=amount('pending')+amount('retry')+amount('running');
+ const other=Object.values(a).reduce((x,y)=>x+y,0)-(a.online||0);
+ const bad=m.errors||m.stale||m.overdue||m.status==='degraded';
+ const phase=m.status==='missing'?'尚无心跳':m.stale?'心跳超时':m.overdue?'维护超时':m.status==='running'?'正在维护':bad?'维护异常':m.last_success?'维护正常':'待首轮完成';
+ const card=(title,value,desc,hint,warn)=>`<div class="ops-tile ${warn?'attention':''}"><span>${esc(title)}</span><strong>${esc(value)}</strong><span>${esc(desc)}</span><small>${esc(hint)}</small></div>`;
+ const notificationIssue=(n.dead||0)+(n.retry||0)+(n.no_channel||0);
+ const expand=$('#opsMore')?.open;
+ $('#opsSummary').innerHTML=`<div class="ops-strip">
+ ${card('资产探测', (a.online||0)+' 在线', (a.offline||0)+' 离线 · '+(a.degraded||0)+' 待确认','其他状态 '+(other-(a.offline||0)-(a.degraded||0))+' 台',other)}
+ ${card('通知 · 近 24 小时',(n.succeeded||0)+' 发送成功',(n.suppressed||0)+' 抑制 · '+notificationIssue+' 异常','最近成功 '+stamp(d.last_notice),notificationIssue)}
+ ${card('任务队列',task+' 进行中',amount('pending')+' 等待 · '+amount('running')+' 执行 · '+amount('retry')+' 重试',amount('dead')+' 历史失败',amount('retry'))}
+ ${card('本地待下发',b.queued+' 已排队',b.expired+' 已过期 · '+b.missing+' 有效但无任务','仅统计封禁，按 IP 计数',b.missing)}
+ ${card('数据维护',phase,'最近成功 '+stamp(m.last_success),'上轮保留 '+(m.protected||0)+' 条关联事件 · '+(m.errors||0)+' 项错误',bad)}
+ </div><details id="opsMore" ${expand?'open':''}><summary>运行明细 · ${stamp(d.generated_at)}（北京时间）</summary>
+ <p>通知按任务最近结果汇总，首次记录在近 24 小时内。${Object.entries(n).map(([k,v])=>esc(opsNoticeLabels[k]||k)+' '+Number(v)).join(' · ')||'暂无通知记录'}。发送成功表示渠道调用成功。</p>
+ <p>任务创建最早时间　${['pending','retry','running'].filter(k=>amount(k)).map(k=>({pending:'等待',retry:'重试',running:'执行'})[k]+' '+stamp(q[k].oldest)).join(' · ')||'暂无进行中任务'}。已过期名单不会补发。</p>
+ <p>维护心跳 ${stamp(m.heartbeat)} · 上轮完成 ${stamp(m.finished_at)} · 用时 ${m.duration??'--'} 秒 · 清理 ${m.removed??'--'} 条过期事件</p></details>
+ ${d.problems.length?`<div class="ops-sources"><p>异常探测 · 最多展示 30 台，任一探测成功后按恢复条件确认</p>${d.problems.map(r=>`<div><b>${esc(r.name)}</b><span>${esc(r.ip)}</span><span>${esc(r.reason)}</span><span>${esc(r.detail||'暂无探测详情')}</span><span>${esc(opsNoticeLabels[r.notice]||(r.status==='degraded'?'未达到离线通知条件':'暂无通知记录'))}</span><span>最近探测 ${stamp(r.last_checked_at)}</span></div>`).join('')}</div>`:''}`;
+}
+async function loadOperations(){
+ ensureListControls('services','#serviceRows',serviceFilters);
+ ensureListControls('actions','#deadRows',actionFilters);
+ const id=state.refreshId;
+ const tasks=[
+   api('/api/v1/operations/summary').then(d=>{if(id===state.refreshId)renderOps(d)}),
+   listApi('services','/api/v1/services').then(rows=>{if(id===state.refreshId)$('#serviceRows').innerHTML=rows.length?rows.map(x=>`<tr><td>${esc(x.service)}</td><td>${badge(x.status)}</td><td>${esc(x.instance_id)}</td><td>${fmt(x.updated_at)}</td></tr>`).join(''):empty(4)}),
+   listApi('actions','/api/v1/actions',{},{status:'dead'}).then(dead=>{if(id===state.refreshId)$('#deadRows').innerHTML=dead.length?dead.map(x=>`<tr><td title="创建时间 ${esc(fmt(x.created_at))}">${esc(fmt(x.updated_at||x.created_at))}</td><td>${esc(x.action_type)}${x.task_ip?'<br>'+esc(x.task_ip):''}</td><td>${esc(x.last_error||'--')}</td><td>${x.attempts}/${x.max_attempts}</td><td>${actionOperation(x)}</td></tr>`).join(''):empty(5)})
+ ];
+ const results=await Promise.allSettled(tasks);
+ if(id!==state.refreshId)return;
+ if(results[0].status==='rejected')$('#opsSummary').textContent='运行摘要暂不可用，请刷新重试';
+ if(results[1].status==='rejected')$('#serviceRows').innerHTML=empty(4,'节点读取失败');
+ if(results[2].status==='rejected')$('#deadRows').innerHTML=empty(5,'任务读取失败');
+ const failed=results.find(r=>r.status==='rejected');
+ if(failed)throw failed.reason;
+}
 function requireToken(){if(state.token)return true;openAuth();return false}
 async function review(id,op){if(!requireToken())return;const prompts={claim:'请输入认领说明：',approve:'请输入批准及处置原因：',reject:'请输入拒绝原因：'};const reason=prompt(prompts[op]||'请输入研判原因：');if(!reason)return;await api(`/api/v1/reviews/${encodeURIComponent(id)}/${op}`,{method:'POST',body:JSON.stringify({reason})});show('研判结果已提交');loadReviews()}
 async function unblock(id){if(!requireToken())return;const reason=prompt('请输入解除封禁原因：');if(!reason)return;await api(`/api/v1/blacklist/${encodeURIComponent(id)}`,{method:'DELETE',body:JSON.stringify({reason})});show('解封任务已进入队列');loadBlacklist()}
 async function deleteLocalListEntry(list, id, address) {
   if (!requireToken()) return;
   const label = list === 'blacklist' ? '黑名单' : '白名单';
-  const reason = prompt(`删除 Monitor 本地${label} ${address}。请输入删除原因。`)?.trim();
+  const reason = prompt(`删除 云枢安全运营平台 本地${label} ${address}。请输入删除原因。`)?.trim();
   if (!reason) return;
   const result = await api(`/api/v1/${list}/${encodeURIComponent(id)}/local`, {
     method:'DELETE', body:JSON.stringify({reason}),
@@ -241,9 +332,27 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
 $('#refreshButton').addEventListener('click',refresh);$('#authButton').addEventListener('click',openAuth);$('#saveToken').addEventListener('click',()=>{state.token=$('#tokenInput').value.trim();if(state.token)sessionStorage.setItem('monitor3_token',state.token);else sessionStorage.removeItem('monitor3_token');refresh()});
 $('#navToggle').addEventListener('click',()=>{const collapsed=!document.body.classList.contains('nav-collapsed');document.body.classList.toggle('nav-collapsed',collapsed);localStorage.setItem('monitor3_nav_collapsed',collapsed?'1':'0');$('#navToggle').textContent=collapsed?'›':'‹';$('#navToggle').title=collapsed?'展开侧栏':'收缩侧栏'});
 if(localStorage.getItem('monitor3_nav_collapsed')==='1'){document.body.classList.add('nav-collapsed');$('#navToggle').textContent='›'}
-$('#addBlacklist').addEventListener('click',()=>{if(requireToken())$('#blackDialog').showModal()});$('#addWhitelist').addEventListener('click',()=>{if(requireToken())$('#whiteDialog').showModal()});
-$('#blackForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/v1/blacklist',{method:'POST',body:JSON.stringify({ip:$('#blackIp').value.trim(),minutes:Number($('#blackMinutes').value),reason:$('#blackReason').value.trim()})});$('#blackDialog').close();e.target.reset();$('#blackMinutes').value='1440';show('黑名单已保存，等待设备下发');await loadLists()}catch(x){show(x.message,true)}});
-$('#whiteForm').addEventListener('submit',async e=>{e.preventDefault();try{const local=$('#whiteExpires').value;await api('/api/v1/whitelist',{method:'POST',body:JSON.stringify({network:$('#whiteNetwork').value.trim(),reason:$('#whiteReason').value.trim(),expires_at:local?new Date(local).toISOString():null})});$('#whiteDialog').close();e.target.reset();show('Monitor 本地白名单已生效');await loadLists()}catch(x){show(x.message,true)}});
+$('#addBlacklist').addEventListener('click',()=>{if(requireToken()){$('#blackError').textContent='';$('#blackDialog').showModal()}});$('#addWhitelist').addEventListener('click',()=>{if(requireToken())$('#whiteDialog').showModal()});
+$('#blackForm').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const form=e.currentTarget, submit=form.querySelector('[type=submit]'), error=$('#blackError');
+  if(submit.disabled)return;
+  submit.disabled=true;
+  error.textContent='';
+  try{
+    await api('/api/v1/blacklist',{method:'POST',body:JSON.stringify({
+      ip:$('#blackIp').value.trim(),minutes:Number($('#blackMinutes').value),
+      description:$('#blackDescription').value,reason:$('#blackReason').value.trim()
+    })});
+  }catch(x){error.textContent=x.message;return}
+  finally{submit.disabled=false}
+  $('#blackDialog').close();
+  form.reset();
+  show('人工封禁已提交，实际结果请在名单中核对');
+  await loadLists();
+});
+$('#blackIp').addEventListener('input',()=>{$('#blackError').textContent=''});
+$('#whiteForm').addEventListener('submit',async e=>{e.preventDefault();try{const local=$('#whiteExpires').value;await api('/api/v1/whitelist',{method:'POST',body:JSON.stringify({network:$('#whiteNetwork').value.trim(),reason:$('#whiteReason').value.trim(),expires_at:local?new Date(local).toISOString():null})});$('#whiteDialog').close();e.target.reset();show('云枢安全运营平台 本地白名单已生效');await loadLists()}catch(x){show(x.message,true)}});
 $('#exportBlacklistConfig').addEventListener('click', async () => {
   if (!requireToken()) return;
   try {
@@ -264,6 +373,8 @@ $('#blackPanel').insertAdjacentHTML('afterbegin', `
   <section id="firewallSyncSummary" class="soc-note firewall-sync-summary" aria-label="黑名单同步设备">
     <div><strong>读取同步设备</strong><span id="firewallSyncDevice">正在读取</span></div>
     <div><strong>封禁下发配置</strong><span id="firewallEnforcementDevice">正在读取</span></div>
+    <div><strong>封禁任务与名单</strong><span id="firewallQueueSummary">正在读取</span><span id="blockReasonSummary"></span></div>
+    <button id="toggleFirewallAutomatic" type="button" class="secondary" disabled>开启自动下发</button>
     <button id="configureFirewallSync" type="button" class="secondary">配置同步目标</button>
   </section>`);
 document.body.insertAdjacentHTML('beforeend', `
@@ -306,27 +417,67 @@ document.body.insertAdjacentHTML('beforeend', `
   </dialog>`);
 const firewallSyncForm = $('#firewallSyncForm');
 const syncStatusText = {ok:'已同步', degraded:'读取失败', waiting:'等待同步'};
-const enforcementModeText = {disabled:'下发关闭', dry_run:'模拟模式', live:'下发已启用'};
+const enforcementModeText = {disabled:'下发关闭', dry_run:'模拟模式', live:'下发已启用', playbook:'仅剧本下发'};
+const automaticToggle = $('#toggleFirewallAutomatic');
+let automaticToggleBusy = false;
 function firewallTargetLabel(target) {
   return target ? (target.host ? `${target.name} · ${target.host}:${target.port}` : target.name) : '未配置';
 }
 async function loadFirewallSyncTarget() {
   try {
     const result = await api('/api/v1/blacklist/sync-target');
-    const {target,synchronization,enforcement} = result;
+    const {target,synchronization,enforcement,backlog} = result;
+    const rules=result.automatic_rules||[], hits=result.block_results_24h||{};
+    $('#blockReasonSummary').textContent=(rules.length?rules.map(r=>r.name).join('、'):'未启用 Web 自动封禁剧本')+
+      ' · 近 24 小时入队 '+(hits.queued||0)+' 次，已有记录跳过 '+(hits.skipped||0)+' 次。已过期名单不补发。';
     $('#firewallSyncDevice').textContent = `${firewallTargetLabel(target)} · ${syncStatusText[synchronization.status] || synchronization.status}`
       + (synchronization.checked_at ? ` · ${fmt(synchronization.checked_at)}` : '');
-    $('#firewallEnforcementDevice').textContent = `${enforcement.host || enforcement.provider || '未配置设备'} · ${enforcementModeText[enforcement.mode] || enforcement.mode}`;
-    $('#blackWriteStatus').textContent = enforcement.mode === 'disabled' ? '设备下发已关闭，保存后仅在 Monitor 排队。' :
+    $('#firewallEnforcementDevice').textContent = `${enforcement.host || '未配置设备'} · ${enforcementModeText[enforcement.mode] || enforcement.mode}`
+      + (enforcement.worker_ready ? '' : ' · 等待任务服务确认');
+    $('#firewallQueueSummary').textContent = `封禁任务 ${backlog.block_jobs} · 解封任务 ${backlog.release_jobs} · 本地待处理 ${backlog.entries} 条（过期 ${backlog.entries-backlog.unexpired_entries}，未过期 ${backlog.unexpired_entries}，其中最近回读已存在 ${backlog.seen_on_device||0}）`
+      + (enforcement.enabled_at && backlog.entries ? `。自动下发自 ${fmt(enforcement.enabled_at)} 起生效，之前的任务不自动补发。` : '');
+    const active = ['live','playbook'].includes(enforcement.mode);
+    automaticToggle.textContent = active ? '关闭自动下发' : '开启自动下发';
+    automaticToggle.disabled = automaticToggleBusy || !result.can_manage_automatic_enforcement ||
+      (!active && !enforcement.configured);
+    $('#blackWriteStatus').textContent = enforcement.mode === 'disabled' ? '设备下发已关闭，保存后仅在 云枢安全运营平台 排队。' :
       enforcement.mode === 'dry_run' ? '当前为模拟模式，保存后将进行模拟处置。' : '保存后提交设备下发，结果可在黑名单列表核对。';
     return result;
   } catch (error) {
     $('#firewallSyncDevice').textContent = '无法读取同步配置';
     $('#firewallEnforcementDevice').textContent = '状态不可用';
+    $('#blockReasonSummary').textContent='';
+    $('#firewallQueueSummary').textContent = '队列状态不可用';
+    automaticToggle.disabled = true;
     $('#blackWriteStatus').textContent = '设备下发状态暂不可用，保存后可在黑名单列表查看处置结果。';
     throw error;
   }
 }
+automaticToggle.addEventListener('click', async () => {
+  if (automaticToggleBusy || !requireToken()) return;
+  automaticToggleBusy = true;
+  automaticToggle.disabled = true;
+  try {
+    const {enforcement} = await loadFirewallSyncTarget();
+    const enabled = !['live','playbook'].includes(enforcement.mode);
+    if (enabled && !confirm(`开启 ${enforcement.host} 的自动下发？只处理开启后产生的新任务，历史积压继续保留。`)) return;
+    await api('/api/v1/blacklist/automatic-enforcement', {method:'PUT', body:JSON.stringify({
+      enabled, target_id:enforcement.id, target_host:enforcement.host, target_port:enforcement.port,
+    })});
+    let result = await loadFirewallSyncTarget();
+    for (let attempt = 0; !result.enforcement.worker_ready && attempt < 5; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 600));
+      result = await loadFirewallSyncTarget();
+    }
+    show(result.enforcement.worker_ready ? (enabled ? '自动下发已开启，仅处理新任务' : '自动下发已关闭') :
+      '开关已保存，等待任务服务确认');
+  } catch (error) {
+    show(error.message, true);
+  } finally {
+    automaticToggleBusy = false;
+    await loadFirewallSyncTarget().catch(() => {});
+  }
+});
 $('#configureFirewallSync').addEventListener('click', async () => {
   if (!requireToken()) return;
   try {
@@ -430,3 +581,41 @@ setInterval(()=>$('#clock').textContent=new Date().toLocaleString('zh-CN',{hour1
 setListTab('black');refresh();setInterval(() => {
   if (!['notifications', 'logInputs'].includes(state.view)) refresh();
 },30000);
+document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('.table-wrap > table').forEach(table => {
+    const header = table.tHead?.rows[0];
+    if (!header) return;
+    const labels = Array.from(header.cells, cell => cell.textContent.trim() || '选择');
+    table.classList.add('responsive-table');
+    table.setAttribute('role', 'table');
+    table.tHead.setAttribute('role', 'rowgroup');
+    header.setAttribute('role', 'row');
+    for (const cell of header.cells) {
+      cell.setAttribute('role', 'columnheader');
+      cell.dataset.column = labels[cell.cellIndex];
+      if (cell.querySelector('input[type=checkbox]')) cell.classList.add('responsive-select-all');
+    }
+    const labelRows = () => {
+      for (const body of table.tBodies) {
+        body.setAttribute('role', 'rowgroup');
+        for (const row of body.rows) {
+          row.setAttribute('role', 'row');
+          let column = 0;
+          for (const cell of row.cells) {
+            cell.setAttribute('role', 'cell');
+            if (cell.colSpan === 1) {
+              cell.dataset.column = labels[column] || '';
+              if (!cell.children.length && cell.textContent.trim()) {
+                cell.classList.add('table-text');
+                if (!cell.hasAttribute('title')) cell.title = cell.textContent.trim();
+              }
+            }
+            column += cell.colSpan;
+          }
+        }
+      }
+    };
+    labelRows();
+    new MutationObserver(labelRows).observe(table, {childList:true, subtree:true});
+  });
+});

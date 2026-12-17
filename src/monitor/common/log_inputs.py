@@ -23,6 +23,14 @@ def input_settings(conn):
     return json.loads(row[0]) if row else {}
 
 
+def observes_only(device, overrides):
+    mode = overrides.get("collection_modes", {}).get(device["id"])
+    if mode is None:
+        return bool(device.get("registered_in_web"))
+    # Bind explicit activation to the verified input, including parser and path.
+    return mode != {"active": True, "parser": device["parser"], "log_glob": device["log_glob"]}
+
+
 def disabled_log_device(overrides, device_id):
     return device_id in overrides.get("disabled_devices", [])
 
@@ -88,7 +96,7 @@ def log_input_roots(settings, device):
     return sorted(root for root in roots if root != Path(root.anchor))
 
 
-def validate_log_directory(value, roots):
+def validate_log_directory(value, roots, *, draft=False):
     if not isinstance(value, str) or len(value) > 500 or not value.isprintable() or any(ch in value for ch in "*?[]"):
         raise ValueError("请输入绝对日志目录，不要包含通配符")
     directory = Path(value)
@@ -101,7 +109,7 @@ def validate_log_directory(value, roots):
         canonical = directory.resolve()
         if not any(canonical.is_relative_to(root.resolve()) for root in approved):
             raise ValueError("目录不能通过链接指向允许范围之外")
-        if not canonical.is_dir():
+        if not canonical.is_dir() and not (draft and not canonical.exists()):
             raise ValueError("目录不存在或采集服务无法访问")
         return str(canonical)
     except (OSError, RuntimeError) as error:
@@ -111,6 +119,10 @@ def validate_log_directory(value, roots):
 def effective_input(device, overrides):
     configured = dict(device)
     saved = overrides.get("devices", {}).get(device["id"], {})
+    if saved.get("parser") and not is_vpn_device(device):
+        from monitor.discovery import PARSER_SOURCES
+        if saved["parser"] in PARSER_SOURCES:
+            configured.update(parser=saved["parser"], source=PARSER_SOURCES[saved["parser"]])
     if saved.get("name"):
         configured["name"] = saved["name"]
     if saved.get("log_mask") or saved.get("log_directory"):

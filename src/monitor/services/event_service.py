@@ -11,7 +11,7 @@ from monitor.domain.policy_engine import EvaluationContext, PolicyEngine
 from monitor.domain.playbook_engine import PlaybookContext, PlaybookEngine
 from monitor.repositories.event_repository import EventRepository
 from monitor.services.notification_templates import payload as notification_payload, readable_time
-from monitor.services.whitelist_service import find_whitelist_match
+from monitor.services.whitelist_service import find_whitelist_match, internal_whitelist_pair
 
 
 class EventService:
@@ -19,11 +19,13 @@ class EventService:
                  playbook_version: str = "", observation_only: bool = False):
         self.db = database
         self.rules = rules
+        self.playbook_only = rules.get("defaults", {}).get("playbook_only") is True
         self.local_region = local_region
         self.policy_engine = PolicyEngine(rules.get("policies", [])) if rules.get("policies") else None
         self.playbook_engine = PlaybookEngine(playbooks or [])
         self.playbook_version = playbook_version or "unversioned"
         self.observation_only = observation_only
+        self.collector_input = None
 
     def submit(self, event: SecurityEvent, location: str = "UNKNOWN", threat: dict | None = None) -> PolicyDecision | None:
         ipaddress.ip_address(event.src_ip)
@@ -32,33 +34,70 @@ class EventService:
         since = (event.occurred_at - timedelta(seconds=window)).isoformat()
         now = utc_now()
         with self.db.transaction(immediate=True) as conn:
+            observation_only = self.observation_only
+            if self.collector_input is not None:
+                # Check inside the same transaction as policy evaluation so a
+                # demotion applies even to a batch that was already in flight.
+                from monitor.common.log_inputs import disabled_log_device, input_settings, observes_only
+                overrides = input_settings(conn)
+                observation_only = (disabled_log_device(overrides, event.device_id)
+                                    or observes_only(self.collector_input, overrides))
             if not EventRepository.insert(conn, event):
                 return None
+            if event.attributes.get("multiple_sources") and event.attributes.get("format") == "ATK/FIREWALLATCK":
+                # The aggregate has no per-source hit counts. Never target the first IP for the group.
+                decision = PolicyDecision(event.id, DecisionType.OBSERVE, "aggregate-attack",
+                                          "multiple sources in one firewall alert", 1, location)
+                EventRepository.save_decision(conn, decision)
+                return decision
             whitelist = find_whitelist_match(conn, event.src_ip, now.isoformat())
+            pair = None
+            if not observation_only and any(
+                    p.get("trigger") == "internal_whitelist_alert" for p in self.playbook_engine.playbooks):
+                pair = internal_whitelist_pair(conn, event.src_ip, event.dst_ip, now.isoformat())
             if whitelist:
-                rule_id = "observation-mode" if self.observation_only else f"whitelist:{whitelist['id']}"
+                rule_id = "observation-mode" if observation_only else f"whitelist:{whitelist['id']}"
                 decision = PolicyDecision(
                     event.id, DecisionType.OBSERVE, rule_id,
                     f"matched {whitelist['network']}: {whitelist['reason'] or 'no reason'}", 1, location,
                 )
                 EventRepository.save_decision(conn, decision)
-                if not self.observation_only:
+                if not observation_only:
                     automation = self.playbook_engine.match_event(
                         event, PlaybookContext(decision.decision.value, 1, location,
                                                tuple((threat or {}).get("tags", [])),
                                                int((threat or {}).get("confidence", 0)), decision.rule_id),
                         "whitelist_alert_created")
-                    if automation:
+                    if pair:
+                        self._close_pair(conn, event, decision, threat, pair, now.isoformat())
+                    elif automation:
                         self._close_whitelist_alert(conn, event, automation, whitelist, now.isoformat())
                 return decision
             count = EventRepository.window_count(conn, event, since)
-            if self.observation_only:
+            if observation_only:
                 decision = PolicyDecision(event.id, DecisionType.OBSERVE, "observation-mode",
                                           "device is in observation mode; automated actions suppressed",
                                           count, location)
                 EventRepository.save_decision(conn, decision)
                 return decision
             decision = self._decide(event, rule, count, location, threat or {})
+            direct = None
+            if not pair and any(p.get("trigger") == "event_block" for p in self.playbook_engine.playbooks):
+                direct = self.playbook_engine.match_event(event, PlaybookContext(
+                    decision.decision.value, count, location, tuple((threat or {}).get("tags", [])),
+                    int((threat or {}).get("confidence", 0)), decision.rule_id), "event_block",
+                    counter=lambda seconds: EventRepository.rolling_count(
+                        conn, event.src_ip, event.source, event.occurred_at, seconds,
+                        conn.execute("SELECT rowid FROM security_events WHERE id=?", (event.id,)).fetchone()[0]))
+                if direct and self.playbook_only:
+                    seconds = direct["playbook"]["match"].get("window_seconds",window)
+                    if not 0 <= (now - event.occurred_at).total_seconds() < seconds:
+                        direct = None
+                if direct:
+                    count = direct.get("window_count", count)
+                    action = direct["action"]
+                    decision = PolicyDecision(event.id, DecisionType.BLOCK, "playbook:" + direct["playbook"]["id"],
+                                              action["reason"], count, location, action["duration_minutes"])
             review_guard = None
             if decision.decision == DecisionType.BLOCK:
                 review_guard = self.playbook_engine.match_block_city(location)
@@ -68,8 +107,22 @@ class EventService:
                     decision = PolicyDecision(event.id, DecisionType.MANUAL_REVIEW,
                                               "playbook:" + playbook["id"], reason, count, location)
             EventRepository.save_decision(conn, decision)
+            if pair and decision.decision != DecisionType.IGNORE:
+                self._close_pair(conn, event, decision, threat, pair, now.isoformat())
             self._queue_event_notification(conn, event, decision, threat or {})
             if decision.decision == DecisionType.BLOCK:
+                if direct:
+                    existing = conn.execute("""SELECT 1 FROM blacklist_entries WHERE ip=? AND
+                        (desired_state='pending_unblock' OR (desired_state IN ('pending_block','blocked')
+                        AND desired_expires_at>?))""", (event.src_ip,now.isoformat())).fetchone()
+                    conn.execute("""INSERT INTO playbook_executions
+                        (id,playbook_id,playbook_version,event_id,action_type,status,reason,details_json,created_at)
+                        VALUES(?,?,?,?,'BLOCK',?,?,?,?)""",
+                        (str(uuid.uuid4()),direct["playbook"]["id"],self.playbook_version,event.id,
+                         "skipped" if existing else "queued",decision.reason,
+                         json.dumps({"ip":event.src_ip,"minutes":decision.block_minutes,"count":count,"description":direct["action"].get("description","SOC_playbook")}),now.isoformat()))
+                    if existing:
+                        return decision
                 expires = now + timedelta(minutes=decision.block_minutes)
                 blacklist_id = str(uuid.uuid4())
                 conn.execute(
@@ -87,8 +140,15 @@ class EventService:
                      count, event.category, event.source, location),
                 )
                 row = conn.execute("SELECT id,version FROM blacklist_entries WHERE ip=?", (event.src_ip,)).fetchone()
+                action_payload = {"ip": event.src_ip, "minutes": decision.block_minutes, "category": event.category,
+                               **({"playbook_id":direct["playbook"]["id"],"description":direct["action"].get("description","SOC_playbook"),"block_rule":direct["playbook"]} if direct else {})}
+                sync = self.playbook_engine.match_event(event, PlaybookContext(
+                    decision.decision.value, count, location), "block_decided")
+                if sync:
+                    action_payload.update(firewall_playbook_id=sync["playbook"]["id"],
+                                          firewall_playbook_expires_at=expires.isoformat(), source=event.source)
                 self._enqueue(conn, "BLOCK", "blacklist", row["id"],
-                              {"ip": event.src_ip, "minutes": decision.block_minutes, "category": event.category},
+                              action_payload,
                               f"block:{row['id']}:{row['version']}", 100)
             elif decision.decision == DecisionType.MANUAL_REVIEW:
                 review_id = str(uuid.uuid4())
@@ -106,6 +166,8 @@ class EventService:
                     (id,dedup_key,event_id,ip,category,source,status,count,reason,resolution,created_at,updated_at,closed_at)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(dedup_key) WHERE status IN ('open','claimed') DO UPDATE SET
+                      event_id=CASE WHEN EXISTS(SELECT 1 FROM security_events WHERE id=review_cases.event_id)
+                                    THEN review_cases.event_id ELSE excluded.event_id END,
                       count=excluded.count,updated_at=excluded.updated_at,reason=excluded.reason""",
                     (review_id, dedup, event.id, event.src_ip, event.category, event.source, review_status,
                      count, decision.reason, resolution, now.isoformat(), now.isoformat(), closed_at),
@@ -164,6 +226,14 @@ class EventService:
         self._enqueue(conn, "NOTIFY", "playbook_notification" if match else "policy_notification",
                       event.id, payload, f"event-notify:{event.id}", 40)
 
+    def _close_pair(self, conn, event, decision, threat, pair, timestamp):
+        context = PlaybookContext(decision.decision.value, decision.window_count, decision.location,
+                                  tuple((threat or {}).get("tags", [])),
+                                  int((threat or {}).get("confidence", 0)), decision.rule_id)
+        hit = self.playbook_engine.match_event(event, context, "internal_whitelist_alert")
+        if hit:
+            self._close_whitelist_alert(conn, event, hit, pair, timestamp)
+
     def _close_whitelist_alert(self, conn, event, automation, whitelist, timestamp):
         playbook_id = automation["playbook"]["id"]
         actor = f"playbook:{playbook_id}"
@@ -195,10 +265,13 @@ class EventService:
             threat = threat or {}
             decision = self.policy_engine.evaluate(event, EvaluationContext(
                 count, location, tuple(threat.get("tags", [])), int(threat.get("confidence", 0))))
+            if self.playbook_only and decision.decision == DecisionType.BLOCK:
+                return PolicyDecision(event.id, DecisionType.MANUAL_REVIEW, decision.rule_id,
+                                      "自动封禁仅由剧本执行",count,location)
             if decision.decision == DecisionType.BLOCK and decision.block_minutes <= 0:
                 decision.block_minutes = int(rule.get("block_minutes", self.rules.get("defaults", {}).get("block_minutes", 10000)))
             return decision
-        block = rule.get("block_threshold")
+        block = None if self.playbook_only else rule.get("block_threshold")
         warn = int(rule.get("warn_threshold", 50))
         is_local = bool(self.local_region) and location != "UNKNOWN" and self.local_region in location
         if block is not None and count >= int(block) and not is_local and location != "UNKNOWN":

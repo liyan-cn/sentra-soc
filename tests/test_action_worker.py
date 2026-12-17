@@ -97,6 +97,8 @@ def test_notification_is_separate_and_idempotent(tmp_path):
 
 
 def test_vmware_playbook_notifies_terminal_results_once_and_ignores_skipped(tmp_path):
+    from monitor.services.vmware_recovery import VMWARE_COMMAND_ERRORS
+
     db = Database(tmp_path / "test.db")
     db.initialize()
     rules = PlaybookEngine([{
@@ -106,14 +108,19 @@ def test_vmware_playbook_notifies_terminal_results_once_and_ignores_skipped(tmp_
         "actions": [{"type": "notify", "reason": "auto recovery result"}],
     }])
     now = utc_now().isoformat()
+    timeout = VMWARE_COMMAND_ERRORS["TIMEOUT"]
+    triggers = {"manual": {"manual": True}, "scheduled": {"slot": now},
+                "forced": {"manual": True, "hard_reset": True}}
     for action_id, success, result in [("reset", True, "RESET_OK"), ("start", True, "START_OK"),
+                                       ("manual", False, timeout), ("scheduled", False, timeout),
+                                       ("forced", False, timeout),
                                        ("failed", False, "private WinRM error"), ("skipped", True, "SKIPPED")]:
         with db.transaction() as conn:
             conn.execute(
                 """INSERT INTO action_outbox(id,action_type,aggregate_type,aggregate_id,payload_json,
                 idempotency_key,status,priority,max_attempts,available_at,created_at,updated_at)
                 VALUES(?,'VMWARE_RESTART','vmware_recovery','vm-test',?,?,'pending',60,1,?,?,?)""",
-                (action_id, json.dumps({"ip": "192.0.2.25"}), action_id, now, now, now),
+                (action_id, json.dumps({"ip": "192.0.2.25", **triggers.get(action_id, {})}), action_id, now, now, now),
             )
         action = claim(db, "worker", 60)
         assert action["id"] == action_id
@@ -121,12 +128,19 @@ def test_vmware_playbook_notifies_terminal_results_once_and_ignores_skipped(tmp_
         assert not finish(db, action, success, result, recovery_playbooks=rules)
     with db.connect() as conn:
         rows = conn.execute("SELECT aggregate_id,payload_json FROM action_outbox WHERE action_type='NOTIFY'").fetchall()
-    assert {row["aggregate_id"] for row in rows} == {"reset", "start", "failed"}
+    assert {row["aggregate_id"] for row in rows} == {"reset", "start", "failed", *triggers}
+    labels = {"manual": "手动恢复", "scheduled": "定时恢复", "forced": "手动强制重置"}
     for row in rows:
         payload = json.loads(row["payload_json"])
         assert payload["trigger"] == "vmware_recovery_finished"
         assert "192.0.2.25" in payload["content"]
         assert "private WinRM error" not in row["payload_json"]
+        key = row["aggregate_id"]
+        assert labels.get(key, "持续离线自动恢复") in payload["content"]
+        if key in triggers:
+            assert timeout in payload["content"]
+        if key == "failed":
+            assert "执行失败或结果待核对" in payload["content"]
 
 
 def test_notification_delivery_is_audited(tmp_path):

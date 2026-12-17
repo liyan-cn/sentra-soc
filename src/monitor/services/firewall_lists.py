@@ -56,6 +56,8 @@ def apply_change(client, list_type, rows, method, body):
 
     ip, minutes, description = destination(body, list_type)
     moved = original is not None and original["ip"] != ip
+    if list_type == "blacklist" and (original is None or moved) and any(row["ip"] == ip for row in rows):
+        raise ValueError("设备黑名单已有此 IP（源地址或目的地址），未重复下发")
     if (original is None or moved) and same_ip(rows, ip):
         raise ValueError("设备目标名单已经包含该源地址，请刷新后核对")
     if list_type == "whitelist" and original:

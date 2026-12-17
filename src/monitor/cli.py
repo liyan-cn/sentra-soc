@@ -65,9 +65,9 @@ def validate(settings) -> list[str]:
     integer("firewall", "timeout_minutes", 10000, 1, 525600)
     number("firewall", "command_timeout_seconds", 10, 1, 60)
     mode = str(firewall.get("mode", "disabled"))
-    if mode not in {"disabled", "dry_run", "live"}:
-        errors.append("firewall.mode must be disabled, dry_run, or live")
-    if mode == "live":
+    if mode not in {"disabled", "dry_run", "live", "playbook"}:
+        errors.append("firewall.mode must be disabled, dry_run, live, or playbook")
+    if mode in {"live", "playbook"}:
         for field in ("host", "username", "known_hosts"):
             if not firewall.get(field):
                 errors.append(f"firewall.{field} is required in live mode")

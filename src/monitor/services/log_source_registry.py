@@ -5,7 +5,7 @@ from monitor.common.log_inputs import audit_pattern, is_vpn_device, log_pattern,
 from monitor.discovery import PARSER_SOURCES
 
 
-def source_definition(data, roots, mappings=None):
+def source_definition(data, roots, mappings=None, *, draft=False):
     if not isinstance(data, dict):
         raise ValueError("采集源必须是对象")
     device_id = data.get("id")
@@ -23,7 +23,7 @@ def source_definition(data, roots, mappings=None):
         if not isinstance(directory, str):
             raise ValueError("请选择日志目录")
         directory = remap_directory(directory.strip(), mappings)
-        safe_path = validate_log_directory(directory, roots)
+        safe_path = validate_log_directory(directory, roots, draft=draft)
         return log_pattern("", data.get(prefix + "_mask", "*.log"), safe_path)
 
     vpn = parser == "huawei_vpn"

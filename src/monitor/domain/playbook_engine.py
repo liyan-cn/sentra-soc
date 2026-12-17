@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from monitor.domain.models import SecurityEvent
@@ -10,17 +10,22 @@ from monitor.domain.playbook_fields import matches_filter
 
 
 PLAYBOOK_ACTIONS = {
+    "event_block": "BLOCK",
+    "risk_feed": "hide_risk",
     "review_created": "close_review",
     "whitelist_alert_created": "close_alert",
+    "internal_whitelist_alert": "close_alert",
     "event_received": "notify",
     "alert_created": "notify",
     "asset_online": "notify",
     "asset_offline": "notify",
     "vmware_recovery_finished": "notify",
     "block_proposed": "require_review",
+    "block_decided": "sync_firewall",
 }
 
-RECOVERY_RESULTS = {"RESET_OK": "已接受软重启命令", "START_OK": "已接受启动命令", "FAILED": "执行失败或结果待核对"}
+RECOVERY_RESULTS = {"RESET_OK": "已接受软重启命令，等待存活探测确认上线", "HARD_RESET_OK": "已接受强制重置命令，等待存活探测确认上线",
+                    "START_OK": "已接受启动命令，等待存活探测确认上线", "FAILED": "执行失败或结果待核对"}
 
 @dataclass(frozen=True, slots=True)
 class PlaybookContext:
@@ -46,7 +51,33 @@ class PlaybookEngine:
         )
 
     def match_event(self, event: SecurityEvent, context: PlaybookContext,
-                         trigger: str = "review_created") -> dict[str, Any] | None:
+                         trigger: str = "review_created", *, counter=None) -> dict[str, Any] | None:
+        if trigger == "event_block":
+            addr = ipaddress.ip_address(event.src_ip)
+            if (addr.version != 4 or not addr.is_global or addr.is_multicast
+                    or context.decision == "IGNORE" or context.rule_id == "observation-mode"
+                    or context.rule_id.startswith("whitelist:")):
+                return None
+            counts = {}
+            def matches(match):
+                excluded = match.get("exclude_cities", [])
+                parts = [part.strip() for part in (context.location or "").split("/")]
+                if excluded and (len(parts) < 3 or normalize_city(parts[-1]) in
+                        {"", "unknown", "未知", "未知城市", "n/a", "-", "--", "none", "null", "0"}
+                        or any(normalize_city(p) == normalize_city(city) for p in parts for city in excluded)):
+                    return False
+                if "window_seconds" in match:
+                    seconds = match["window_seconds"]
+                    if counter is None:
+                        return False
+                    if seconds not in counts:
+                        counts[seconds] = counter(seconds)
+                    return self._matches(match, event, replace(context, window_count=counts[seconds]))
+                return self._matches(match, event, context)
+            hit = self.match_trigger(trigger, matches)
+            if hit and "window_seconds" in hit["playbook"]["match"]:
+                hit["window_count"] = counts[hit["playbook"]["match"]["window_seconds"]]
+            return hit
         return self.match_trigger(trigger, lambda match: self._matches(match, event, context))
 
     def match_asset(self, trigger: str, asset: dict, transition: str | None = None) -> dict[str, Any] | None:
@@ -78,7 +109,8 @@ class PlaybookEngine:
     def match_recovery_result(self, result: str) -> dict[str, Any] | None:
         if result not in RECOVERY_RESULTS:
             return None
-        return self.match_trigger("vmware_recovery_finished", lambda match: result in values(match, "result"))
+        return self.match_trigger("vmware_recovery_finished", lambda match: result in values(match, "result")
+                                  or (result == "HARD_RESET_OK" and "RESET_OK" in values(match, "result")))
 
     def match_block_city(self, location: str) -> dict[str, Any] | None:
         city = normalize_city(location)

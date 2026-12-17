@@ -7,6 +7,8 @@ from pathlib import Path
 
 from monitor.common.log_inputs import is_canonical_log_file
 from monitor.domain.models import utc_now
+from monitor.parsers.mixed import decode_log
+from monitor.services.syslog_audit import save_counts
 from monitor.plugins.contracts import RawRecord
 
 
@@ -122,7 +124,7 @@ class FileTailSource:
                             or time.time() - os.fstat(stream.fileno()).st_mtime < 60):
                         break
                 records.append(RawRecord(
-                    data=line.decode("utf-8", errors="replace").replace("\r\n", "\n"),
+                    data=decode_log(line).replace("\r\n", "\n"),
                     source_id=self.source_id,
                     checkpoint={"file_path": self.path, "inode": self.inode, "offset": stream.tell(),
                                 "line_count": len(records) + 1, "batch_start": self.offset,
@@ -147,6 +149,7 @@ class FileTailSource:
             if duplicate:
                 return
             timestamp = utc_now().isoformat()
+            save_counts(conn, self.source_id, timestamp, checkpoint.get("audit_counts"))
             if checkpoint.get('line_count'):
                 conn.execute("""INSERT INTO ingestion_hourly_stats(hour,device_id,line_count,last_seen_at)
                              VALUES(?,?,?,?) ON CONFLICT(hour,device_id) DO UPDATE SET

@@ -101,17 +101,6 @@ body.nav-collapsed .soc-nav-group{display:none}
 .table-wrap :is(th, td) { padding: 10px var(--panel-padding); }
 .table-wrap th { z-index: 1; }
 .table-wrap :is(th, td).select-cell { width: 1%; }
-.table-wrap .row-actions { min-width: max-content; }
-.table-wrap:has(#eventRows) td:nth-child(6),
-.table-wrap:has(#reviewRows) td:nth-child(7),
-.table-wrap:has(#alertRows) td:nth-child(3),
-.table-wrap:has(#assetRows) td:nth-child(2),
-.table-wrap:has(#deadRows) td:nth-child(2) {
-  white-space: normal;
-  min-width: 11rem;
-  max-width: 28rem;
-  overflow-wrap: anywhere;
-}
 .soc-form-grid, .soc-form-grid fieldset { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .soc-form-grid .check input { flex: none; margin: 0; }
 dialog { max-height: calc(100dvh - 28px); border-radius: 10px; overscroll-behavior: contain; }
@@ -175,6 +164,8 @@ dialog .dialog-head > button { flex-shrink: 0; }
 .winrm-setup { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--line); }
 .winrm-setup summary { cursor: pointer; color: var(--cyan); font-weight: 600; }
 .winrm-setup label { display: block; }
+.winrm-setup .winrm-compatibility-option { display:flex; align-items:center; gap:8px; }
+.winrm-compatibility-option input { width:auto; margin:0; }
 #winrmSetupCommand { font: 12px/1.5 Consolas, monospace; }
 #winrmSetupStatus { margin-left: 8px; }
 
@@ -238,7 +229,6 @@ dialog .dialog-head > button { flex-shrink: 0; }
 .log-device-actions { display: grid; justify-items: start; align-content: start; gap: 6px; }
 .log-device-actions p:empty { display: none; }
 .vpn-log-group .log-device-grid { grid-template-columns: minmax(0, 1fr); }
-#logInputs td:nth-child(3) { white-space: normal; overflow-wrap: anywhere; min-width: 10rem; }
 
 @container log-settings (min-width: 610px) {
   .vpn-log-group .log-device-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -249,3 +239,196 @@ dialog .dialog-head > button { flex-shrink: 0; }
   #vpnWindowForm { grid-template-columns: minmax(0, 1fr); justify-content: stretch; }
   #vpnWindowForm button, .log-device-actions button { width: 100%; }
 }
+
+/* Tables keep all columns on wide screens and keep every field visible on narrow panels. */
+.table-wrap { container: table-panel / inline-size; min-width: 0; }
+.table-wrap > .responsive-table { table-layout: auto; width: 100%; min-width: 0; }
+.table-wrap > .responsive-table :is(th, td) {
+  min-width: 0;
+  max-width: none;
+  padding: 9px clamp(5px, .65vw, 12px);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.table-wrap > .responsive-table :is(th, td).select-cell { width: 35px; }
+.table-wrap > .responsive-table .row-actions { min-width: 0; white-space: normal; }
+.table-wrap > .responsive-table :is(button, .badge) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.table-wrap > .responsive-table button { padding-inline: 7px; }
+.table-wrap .responsive-table [data-column="操作"] .row-actions { gap: 5px; }
+.table-wrap > .responsive-table :is(col, th) { max-width: 100%; }
+.table-wrap > .responsive-table .row-actions { align-items: center; }
+.table-wrap > .responsive-table .row-actions > * { min-width: 0; margin: 0; }
+.correlation-preview { margin-top: 14px; }
+.correlation-preview #threatCorrelationStatus { margin: 8px var(--panel-padding); }
+.correlation-preview #threatCorrelationStatus:empty { display: none; }
+.table-wrap > .responsive-table .badge {
+  display: inline-block;
+  vertical-align: middle;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
+@container table-panel (min-width: 861px) {
+  #blackPanel .responsive-table th:is([data-column="方向"], [data-column="有效期"], [data-column="操作"]) {
+    white-space: nowrap;
+  }
+  #blackPanel .responsive-table th[data-column="方向"] { width: 5.5em; }
+  #blackPanel .responsive-table th[data-column="有效期"] { width: 9em; }
+  #blackPanel .responsive-table th[data-column="操作"] { width: 7em; }
+  #blackPanel .responsive-table td[data-column="操作"] button { white-space: nowrap; }
+  #blackPanel .responsive-table th[data-column="备注"] { width: 18%; }
+  #blackPanel .responsive-table th[data-column="加入时间"] { width: 15%; }
+  #blackPanel .responsive-table td[data-column="加入时间"] { font-variant-numeric: tabular-nums; }
+}
+
+.task-table-wrap .responsive-table :is(th, td)[data-column="尝试"] {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+@media (min-width: 601px) {
+  .task-table-wrap { container-name: task-panel; }
+  .task-table-wrap .responsive-table :is(th, td) { padding-block: 7px; }
+  .task-table-wrap .responsive-table th[data-column="尝试"] { width: 6em; }
+  .task-table-wrap .responsive-table th[data-column="操作"] { width: 1%; }
+  .task-table-wrap .responsive-table th[data-column="错误"] { width: auto; }
+  .task-table-wrap .responsive-table th[data-column="更新时间"] { width: 8em; }
+  .task-table-wrap .responsive-table th[data-column="类型 / IP"] { width: 11em; }
+  .task-table-wrap .responsive-table td[data-column="更新时间"] { word-break: normal; font-variant-numeric: tabular-nums; }
+}
+@media (max-width: 600px) {
+  .task-table-wrap .responsive-table tbody td[data-column="错误"] { grid-column: 1 / -1; }
+  .task-table-wrap .responsive-table tbody td[data-column="操作"] { grid-column: auto; }
+}
+
+@container table-panel (min-width: 861px) {
+  .table-wrap > .responsive-table th.responsive-select-all { width: 34px; }
+  .table-wrap > .responsive-table :is(th, td) { padding-block: 6px; }
+  .table-wrap > .responsive-table th[data-column="操作"] { width: 20%; }
+  .table-wrap > .responsive-table th:is([data-column="命中"], [data-column="状态"], [data-column="等级"], [data-column="重要性"]) {
+    width: 1%;
+    white-space: nowrap;
+  }
+  .table-wrap > .responsive-table :is(.row-actions button, button[data-retry]) { padding: 4px 7px; font-size: 12px; }
+  #assets .responsive-table th[data-column="操作"] { width: 24%; }
+  #reviews .responsive-table th[data-column="事件时间"] { width: 12em; }
+  #reviews .responsive-table th[data-column="原因"] { width: 23%; }
+  #reviews .responsive-table th[data-column="操作"] { width: 17%; }
+  #playbooks .playbook-list .responsive-table th[data-column="操作"] { width: 16%; }
+  .table-wrap > .responsive-table td[data-column="原因"] { white-space: pre-wrap; }
+}
+
+@container table-panel (min-width: 1100px) {
+  #assets .responsive-table th[data-column="操作"] { width: 21%; }
+}
+
+@container table-panel (max-width: 860px) {
+  .table-wrap > .responsive-table,
+  .table-wrap > .responsive-table :is(tbody, tr) { display: block; width: 100%; }
+  .table-wrap > .responsive-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+  .responsive-table:has(.responsive-select-all) thead {
+    position: static;
+    display: block;
+    width: 100%;
+    height: auto;
+    clip-path: none;
+    overflow: visible;
+  }
+  .responsive-table:has(.responsive-select-all) th:not(.responsive-select-all) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+  .table-wrap > .responsive-table th.responsive-select-all {
+    display: flex;
+    width: auto;
+    align-items: center;
+    gap: 8px;
+  }
+  .responsive-table th.responsive-select-all::after { content: "选择当前页"; }
+  .table-wrap > .responsive-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 118px), 1fr));
+    padding: 8px;
+    gap: 6px;
+    border-bottom: 1px solid var(--line);
+  }
+  .table-wrap > .responsive-table tbody td {
+    display: block;
+    width: auto;
+    min-width: 0;
+    padding: 5px 7px;
+    border: 0;
+  }
+  .table-wrap > .responsive-table tbody td[data-column]:not([data-column=""])::before {
+    content: attr(data-column);
+    display: block;
+    margin-bottom: 3px;
+    color: var(--muted);
+    font-size: 10px;
+  }
+  .table-wrap > .responsive-table tbody td:is([colspan], [data-column="操作"]) { grid-column: 1 / -1; }
+  .table-wrap > .responsive-table tbody tr:nth-child(even) { background: rgba(18, 46, 62, .24); }
+}
+
+.table-wrap .responsive-table .row-actions, .list-toolbar > div, .pager, .dialog-actions { flex-wrap: wrap; }
+.page-head, .panel-head, .soc-toolbar, .review-toolbar, .list-toolbar { flex-wrap: wrap; gap: 8px 12px; }
+.page-head > *, .panel-head > *, .soc-toolbar > *, .review-toolbar > * { min-width: 0; }
+.page-head :is(h1, p), .panel-head :is(h2, span) { overflow-wrap: anywhere; }
+.soc-toolbar button, .review-toolbar button, .pager button { white-space: nowrap; }
+#playbooks .playbook-list .responsive-table td:last-child .row-actions { flex-wrap: wrap; }
+#playbooks .playbook-list .responsive-table td:last-child button { min-inline-size: 0; }
+.shell > main, dialog form, dialog fieldset, .filter-grid > *, .soc-form-grid > * { min-width: 0; }
+dialog :is(pre, textarea), .notification-template-grid pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+dialog input:not([type="checkbox"]), dialog :is(select, textarea) { min-width: 0; max-width: 100%; }
+@media (max-width: 760px) {
+  .shell > nav, .shell > nav .nav-scroll { display: grid; overflow: visible; }
+  .shell > nav .nav-scroll { grid-template-columns: repeat(auto-fit, minmax(min(100%, 106px), 1fr)); gap: 4px; padding-right: 0; }
+  .shell > nav .nav-item { width: 100%; min-width: 0; margin: 0; padding: 7px 6px; white-space: normal; }
+  .shell > nav .nav-item i { flex-basis: 12px; }
+  .shell > nav .nav-label { white-space: normal; overflow-wrap: anywhere; }
+  .shell > nav .nav-utility { justify-content: flex-start; }
+  .topbar .global-status { flex-shrink: 0; }
+}
+
+@container table-panel (min-width: 861px) {
+  #assets .responsive-table :is(th,td):is([data-column="类型"],[data-column="机房"]) {
+    padding-inline-start: calc(clamp(5px, .65vw, 12px) + 12px);
+    text-align: left;
+    word-break: normal;
+  }
+  #assets .responsive-table th[data-column="类型"] { width: 7.5em; }
+  #assets .responsive-table th[data-column="机房"] { width: 7em; }
+  #assets .responsive-table :is(th,td)[data-column="类型"] { white-space: nowrap; }
+  #assets .responsive-table td[data-column="机房"] { min-width: calc(4em + 36px); }
+}
+@container table-panel (min-width: 1100px) {
+  #assets .responsive-table td[data-column="来源"] { white-space: nowrap; }
+}
+
+#assetRows .asset-network-line { display:block; line-height:1.45; font-variant-numeric:tabular-nums; }
+@container table-panel (min-width:861px) {
+  #assetRows .asset-network-line { white-space:nowrap; }
+}
+
+@container table-panel (min-width:861px) {
+  #blackPanel .responsive-table th[data-column="加入时间"] { width:13.5%; }
+  #blackPanel .responsive-table th[data-column="命中"] { width:5%; }
+  #blackPanel .responsive-table :is(th,td)[data-column="命中"] { padding-inline-start:4px; white-space:nowrap; }
+  #blackPanel .responsive-table :is(th,td)[data-column="加入时间"] { white-space:nowrap; }
+}
+#workspaceSummary { grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr)); }
+#findingForm { display:grid; gap:12px; }
+#findingForm label { display:grid; gap:5px; }
+#findingForm [hidden] { display:none; }

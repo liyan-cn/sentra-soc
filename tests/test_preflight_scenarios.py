@@ -174,7 +174,7 @@ def test_discovery_database_lock_keeps_record_for_retry(db, tmp_path, monkeypatc
     import sqlite3
     from monitor.workers import discovery_worker
     log = tmp_path / "h3c.log"
-    log.write_text("Sep 10 19:00:00 H3C %%10FILTER/6/FILTER: SrcIPAddr(5)=203.0.113.8;DstIPAddr(5)=192.0.2.1;Event(5)=Deny;\n", encoding="utf-8")
+    log.write_text("Sep 10 19:00:00 H3C %%10IPS/4/ATTACK: Type(5)=Scan; SrcIPAddr(5)=203.0.113.8;DstIPAddr(5)=192.0.2.1;Event(5)=Deny;\n", encoding="utf-8")
     with db.transaction() as conn:
         conn.execute("""INSERT INTO discovered_devices(id,source_ip,status,parser,source,
                      log_glob,first_seen_at,last_seen_at,confirmed_at) VALUES(?,?,?,?,?,?,?,?,?)""",

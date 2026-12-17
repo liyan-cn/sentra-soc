@@ -116,6 +116,7 @@ def test_maintenance_aggregates_and_removes_old_events(tmp_path):
                VALUES('d1','old','x','bad',?,?)""", (old.isoformat(), old.isoformat())
         )
 
+        conn.execute("UPDATE soc_alerts SET status='closed' WHERE event_id='old'")
     report = run_once(Settings(), db)
 
     assert report["deleted"]["security_events"] == 1

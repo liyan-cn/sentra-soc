@@ -16,6 +16,7 @@ from monitor.plugins.builtins import create_registry
 from monitor.parsers import get_parser
 from monitor.services.event_service import EventService
 from monitor.sources import FileTailSource
+from monitor.services.syslog_audit import parse_record
 from .runtime import build_runtime, heartbeat, install_shutdown_handlers
 
 
@@ -89,6 +90,8 @@ def run(device_id: str, *, runtime=None, stopping=None, managed_device=None):
             stopping.wait(5)
             continue
         updated = effective_input(base_device, overrides)
+        if updated["parser"] != device["parser"]:
+            parser = get_parser(updated["parser"])
         if (updated["log_glob"], updated["paths_managed"]) != (device["log_glob"], device["paths_managed"]):
             source = FileTailSource(db, device_id, updated["log_glob"], start_at_end=True,
                                     reject_symlinks=updated["paths_managed"])
@@ -99,21 +102,23 @@ def run(device_id: str, *, runtime=None, stopping=None, managed_device=None):
             service = EventService(db, latest_rules, settings.section("policy").get("local_region", ""),
                                    latest_playbooks, playbook_loader.version, observation_only=managed_device is not None)
             logger.info("policy or playbook rules reloaded", extra={"device": device_id})
+        service.collector_input = device
         records = source.poll(int(device.get("batch_size", 100)))
         if not records:
             heartbeat(db, f"collector:{device_id}", source.health()["status"], {
-                **source.health(), "rules_version": rule_loader.version, "rules_error": rule_loader.last_error,
+                **source.health(), "parser": device["parser"], "rules_version": rule_loader.version, "rules_error": rule_loader.last_error,
                 "playbooks_version": playbook_loader.version, "playbooks_error": playbook_loader.last_error})
             last_heartbeat = time.monotonic()
             stopping.wait(float(device.get("poll_seconds", 1)))
             continue
         last_checkpoint = None
+        batch_audit = {}
         for index, record in enumerate(records, 1):
             retry_record = False
             try:
                 if record.checkpoint.get('unterminated_tail'):
                     raise ValueError('Archived log has an unterminated final fragment; preserved for inspection')
-                event = parser.parse(record.data, device_id)
+                event = parse_record(parser, record, device_id, batch_audit, db, geo, settings, overrides)
                 location, threat = enrich_event(event, geo, intel, logger)
                 decision = service.submit(event, location, threat)
                 if decision:
@@ -137,13 +142,15 @@ def run(device_id: str, *, runtime=None, stopping=None, managed_device=None):
             now = time.monotonic()
             if now - last_heartbeat >= heartbeat_interval:
                 heartbeat(db, f"collector:{device_id}", "running", {
-                    **source.health(), "batch_processed": index, "batch_size": len(records),
+                    **source.health(), "parser": device["parser"], "batch_processed": index, "batch_size": len(records),
                     "rules_version": rule_loader.version, "rules_error": rule_loader.last_error,
                     "playbooks_version": playbook_loader.version,
                     "playbooks_error": playbook_loader.last_error})
                 last_heartbeat = now
         if last_checkpoint:
             try:
+                if batch_audit:
+                    last_checkpoint["audit_counts"] = batch_audit
                 source.commit(last_checkpoint)
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc).lower():
@@ -151,7 +158,7 @@ def run(device_id: str, *, runtime=None, stopping=None, managed_device=None):
                 logger.warning("database busy; collector checkpoint will retry",
                                extra={"device": device_id})
         heartbeat(db, f"collector:{device_id}", details={
-            **source.health(), "rules_version": rule_loader.version, "rules_error": rule_loader.last_error,
+            **source.health(), "parser": device["parser"], "rules_version": rule_loader.version, "rules_error": rule_loader.last_error,
             "playbooks_version": playbook_loader.version, "playbooks_error": playbook_loader.last_error})
         last_heartbeat = time.monotonic()
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from monitor.infrastructure.geolocation import GeoLocationService
+from monitor.infrastructure.geolocation import DEFAULT_ENDPOINT, GeoLocationService
 from monitor.infrastructure.notifier import WeChatNotifier
 from monitor.infrastructure.providers import create_huawei_action
 from monitor.infrastructure.nftables import create_nftables_action
@@ -27,7 +27,8 @@ def create_registry() -> PluginRegistry:
     registry.register("notifiers", "fanout", lambda config, **context: create_fanout_notifier(
         config, registry=registry, **context))
     registry.register("geolocation", "ip_api", lambda config, **kwargs: GeoLocationService(
-        kwargs["database"], endpoint=config.get("endpoint", "http://ip-api.com/json/{ip}?lang=zh-CN"),
+        kwargs["database"], endpoint=config.get("endpoint", DEFAULT_ENDPOINT),
+        fallbacks=config.get("fallbacks", ["db_ip", "ipinfo_lite"]),
         ttl_days=int(config.get("ttl_days", 7)), timeout_seconds=float(config.get("timeout_seconds", 3)),
         failure_ttl_minutes=int(config.get("failure_ttl_minutes", 60)),
         failure_threshold=int(config.get("failure_threshold", 5)),

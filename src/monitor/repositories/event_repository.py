@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import timedelta
+
 from monitor.domain.models import PolicyDecision, SecurityEvent, utc_now
 
 
@@ -21,6 +23,14 @@ class EventRepository:
         return conn.execute(
             "SELECT COUNT(*) FROM security_events WHERE src_ip=? AND source=? AND occurred_at>=?",
             (event.src_ip, event.source, since),
+        ).fetchone()[0]
+
+    @staticmethod
+    def rolling_count(conn, ip, source, end, seconds, row_id):
+        return conn.execute(
+            """SELECT COUNT(*) FROM security_events WHERE src_ip=? AND source=?
+               AND occurred_at>? AND occurred_at<=? AND rowid<=?""",
+            (ip, source, (end-timedelta(seconds=seconds)).isoformat(), end.isoformat(), row_id)
         ).fetchone()[0]
 
     @staticmethod

@@ -8,6 +8,7 @@ import re
 DEFAULT_SYNC_TARGET = "default"
 SYNC_SETTING = "firewall_sync_target"
 ENFORCEMENT_SETTING = "firewall_enforcement_target"
+WEB_ENFORCEMENT_SETTING = "firewall_web_enforcement"
 PROFILES_SETTING = "firewall_web_profiles"
 FIREWALL_ACTIONS = ("BLOCK", "REFRESH_BLOCK", "UNBLOCK")
 
@@ -72,6 +73,32 @@ def public_sync_target(target):
         return None
     return {"id": target["id"], "name": target["name"], "provider": target["provider"],
             "host": str(target["host"]), "port": int(target.get("port", 22))}
+
+
+def web_enforcement(conn):
+    row = conn.execute("SELECT value_json FROM runtime_settings WHERE name=?", (WEB_ENFORCEMENT_SETTING,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def enforcement_binding(target_id, config):
+    if not config or not config.get("host"):
+        return None
+    return [target_id, str(config["host"]), int(config.get("port", 22))]
+
+
+def enforcement_window(conn, target_id, config):
+    override = web_enforcement(conn)
+    if override and override.get("binding") == enforcement_binding(target_id, config):
+        return override.get("enabled_at")
+    return None
+
+
+def enforcement_state(settings, conn, target_id, config):
+    override = web_enforcement(conn)
+    if override is None:
+        return (str(settings.section("firewall").get("mode", "disabled")).lower() if config else "disabled"), None
+    window = enforcement_window(conn, target_id, config)
+    return ("live" if window else "disabled"), window
 
 
 def sync_password(settings, target):

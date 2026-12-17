@@ -108,6 +108,7 @@ def test_bounded_combined_replay_recovers_login_without_duplicate_notice(tmp_pat
 
 
 def test_huawei_login_logout_and_duplicate_session(tmp_path):
+    import json
     db = Database(tmp_path / "monitor.db")
     db.initialize()
     login = ("Aug  4 20:01:02 firewall USERLOGINSUCC User Name=alice, "
@@ -125,6 +126,10 @@ def test_huawei_login_logout_and_duplicate_session(tmp_path):
         assert conn.execute("SELECT COUNT(*) FROM vpn_sessions WHERE status='active'").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM vpn_sessions WHERE status='closed'").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM action_outbox WHERE action_type='NOTIFY'").fetchone()[0] == 1
+        notice = json.loads(conn.execute("SELECT payload_json FROM action_outbox WHERE action_type='NOTIFY'").fetchone()[0])
+        assert notice["template_kind"] == "vpn_duplicate"
+        assert "【登录账号】alice" in notice["content"]
+        assert "公网IP：1.2.3.4\n虚拟IP：10.40.90.8" in notice["content"]
 
     logout = ("Aug  4 20:03:02 firewall USERLOGOUT User Name=alice, "
               "Virtual IP=10.40.90.9, Client IP=5.6.7.8, Logout Reason=timeout)")

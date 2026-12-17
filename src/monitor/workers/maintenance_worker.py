@@ -45,7 +45,7 @@ def _maintenance_write(db):
 def _delete_batch(db, table: str, column: str, cutoff: str, batch_size: int, max_batches: int = 20) -> int:
     """Delete old rows in short transactions; table names only come from the allowlist above."""
     allowed=set(RETENTION_TARGETS.values()) | {(name,'hour') for name in (
-        'source_hourly_stats','ingestion_hourly_stats','source_alert_hourly_stats')}
+        'source_hourly_stats','ingestion_hourly_stats','source_alert_hourly_stats','syslog_audit_hourly')}
     if (table,column) not in allowed:
         raise ValueError('unsupported retention target')
     deleted = 0
@@ -89,20 +89,61 @@ def _delete_batch(db, table: str, column: str, cutoff: str, batch_size: int, max
     return deleted
 
 
-def _delete_events(db, cutoff: str, batch_size: int, max_batches: int = 20) -> int:
+def _delete_events(db, cutoff: str, batch_size: int, max_batches: int = 20, *, stats=None) -> int:
+    """Advance past protected evidence without deleting references or starving later rows."""
+    key = "retention_cursor:security_events"
+    with db.connect() as conn:
+        row = conn.execute("SELECT value_json FROM runtime_settings WHERE name=?", (key,)).fetchone()
+    stamp, seq = json.loads(row[0]) if row else ("", 0)
     deleted = 0
+    protected = 0
+    limit = min(batch_size, 10)
     for _ in range(max_batches):
-        ids = [row[0] for row in _candidate_rows(db,
-            "SELECT id FROM security_events WHERE occurred_at<? LIMIT ?", (cutoff, min(batch_size, 10)))]
-        if not ids:
-            return deleted
+        rows = _candidate_rows(db, """
+            SELECT e.occurred_at,e.rowid,e.id,
+                EXISTS(SELECT 1 FROM playbook_executions p WHERE p.event_id=e.id)
+                OR EXISTS(SELECT 1 FROM review_cases r WHERE r.event_id=e.id)
+                OR EXISTS(SELECT 1 FROM soc_alerts a WHERE a.event_id=e.id
+                          AND a.status NOT IN ('closed','suppressed')) AS protected
+            FROM security_events e
+            WHERE e.occurred_at>=? AND (e.occurred_at,e.rowid)>(?,?) AND e.occurred_at<?
+            ORDER BY e.occurred_at,e.rowid LIMIT 200
+        """, (stamp, stamp, seq, cutoff))
+        ids = []
+        for stamp, seq, event_id, keep in rows:
+            if keep:
+                protected += 1
+            else:
+                ids.append(event_id)
+                if len(ids) == limit:
+                    break
+        done = len(rows) < 200 and len(ids) < limit
         with _maintenance_write(db) as conn:
-            marks = ",".join("?" for _ in ids)
-            conn.execute(f"DELETE FROM policy_decisions WHERE event_id IN ({marks})", ids)  # SQL structure uses fixed internal identifiers/clauses; values are bound separately.  # nosec B608
-            conn.execute(f"DELETE FROM soc_alerts WHERE event_id IN ({marks})", ids)  # SQL structure uses fixed internal identifiers/clauses; values are bound separately.  # nosec B608
-            conn.execute(f"DELETE FROM security_events WHERE id IN ({marks})", ids)  # SQL structure uses fixed internal identifiers/clauses; values are bound separately.  # nosec B608
-        deleted += len(ids)
+            if ids:
+                # Revalidate under the write lock in case a playbook or analyst just used an event.
+                marks = ",".join("?" for _ in ids)
+                safe = [r[0] for r in conn.execute(f"""
+                    SELECT id FROM security_events e WHERE id IN ({marks}) AND occurred_at<?
+                    AND NOT EXISTS(SELECT 1 FROM playbook_executions p WHERE p.event_id=e.id)
+                    AND NOT EXISTS(SELECT 1 FROM review_cases r WHERE r.event_id=e.id)
+                    AND NOT EXISTS(SELECT 1 FROM soc_alerts a WHERE a.event_id=e.id
+                                   AND a.status NOT IN ('closed','suppressed'))
+                """, (*ids, cutoff))]
+                protected += len(ids) - len(safe)
+                if safe:
+                    marks = ",".join("?" for _ in safe)
+                    conn.execute(f"DELETE FROM policy_decisions WHERE event_id IN ({marks})", safe)
+                    conn.execute(f"DELETE FROM soc_alerts WHERE event_id IN ({marks})", safe)
+                    deleted += conn.execute(f"DELETE FROM security_events WHERE id IN ({marks})", safe).rowcount
+            cursor = ["", 0] if done else [stamp, seq]
+            conn.execute("""INSERT INTO runtime_settings(name,value_json,updated_at) VALUES(?,?,?)
+                ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
+                (key, json.dumps(cursor), utc_now().isoformat()))
+        if done:
+            break
         time.sleep(0.02)
+    if stats is not None:
+        stats["protected_events"] = protected
     return deleted
 
 
@@ -159,7 +200,7 @@ def run_once(settings, db) -> dict:
                 db, now.date() - timedelta(days=days_ago),
                 float(retention.get("aggregation_timeout_seconds", 30)),
             )
-        except sqlite3.OperationalError as exc:
+        except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
             details.setdefault("errors", []).append("aggregation: " + str(exc))
 
     deleted = details["deleted"]
@@ -168,21 +209,22 @@ def run_once(settings, db) -> dict:
         days = int(retention.get(setting, 30))
         try:
             deleted[table] = _delete_batch(db, table, column, (now - timedelta(days=days)).isoformat(), batch_size)
-        except sqlite3.OperationalError as exc:
+        except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
             details.setdefault('errors', []).append(table + ': ' + str(exc))
+    heartbeat(db, "maintenance-worker", "running", {"phase": "retention", "table": "security_events"})
     event_days = int(retention.get("security_events_days", 180))
     try:
         deleted["security_events"] = _delete_events(
-            db, (now - timedelta(days=event_days)).isoformat(), batch_size
+            db, (now - timedelta(days=event_days)).isoformat(), batch_size, stats=details
         )
-    except sqlite3.OperationalError as exc:
+    except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
         details.setdefault('errors', []).append('security_events: ' + str(exc))
-    for table in ('source_hourly_stats', 'ingestion_hourly_stats', 'source_alert_hourly_stats'):
+    for table in ('source_hourly_stats', 'ingestion_hourly_stats', 'source_alert_hourly_stats','syslog_audit_hourly'):
         try:
             deleted[table] = _delete_batch(
                 db, table, "hour", (now - timedelta(days=event_days)).isoformat()[:13], batch_size
             )
-        except sqlite3.OperationalError as exc:
+        except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
             details.setdefault('errors', []).append(table + ': ' + str(exc))
     with db.connect() as conn:
         checkpoint = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
@@ -190,17 +232,41 @@ def run_once(settings, db) -> dict:
     return details
 
 
+def record_cycle(db, details, elapsed):
+    """Keep the last completed run visible even during the next cycle."""
+    stamp = utc_now().isoformat()
+    summary = {
+        "finished_at": stamp, "duration": round(elapsed, 2),
+        "errors": len(details.get("errors", [])),
+        "removed": details.get("deleted", {}).get("security_events", 0),
+        "protected": details.get("protected_events", 0),
+    }
+    with db.transaction(immediate=True) as conn:
+        old = conn.execute("SELECT value_json FROM runtime_settings WHERE name='maintenance_result'").fetchone()
+        previous = json.loads(old[0]) if old else {}
+        summary["last_success"] = previous.get("last_success") if summary["errors"] else stamp
+        conn.execute("""INSERT INTO runtime_settings(name,value_json,updated_at)
+                        VALUES('maintenance_result',?,?) ON CONFLICT(name) DO UPDATE SET
+                        value_json=excluded.value_json,updated_at=excluded.updated_at""", (json.dumps(summary), stamp))
+
+
 def run():
     settings, db, _ = build_runtime()
     stopping = install_shutdown_handlers()
     interval = max(60, int(settings.section("retention").get("interval_seconds", 300)))
     while not stopping.is_set():
+        start = time.monotonic()
         try:
             details = run_once(settings, db)
-            heartbeat(db, "maintenance-worker", "degraded" if details.get("errors") else "ok", details)
-        except sqlite3.OperationalError as exc:
-            logging.getLogger(__name__).warning("maintenance cycle deferred: %s", exc)
-            heartbeat(db, "maintenance-worker", "degraded", {"last_error": str(exc)})
+        except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
+            details = {"errors": ["cycle: " + str(exc)]}
+        try:
+            record_cycle(db, details, time.monotonic() - start)
+        except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
+            details.setdefault("errors", []).append("summary: " + str(exc))
+        if details.get("errors"):
+            logging.getLogger(__name__).warning("maintenance cycle incomplete: %s", details["errors"])
+        heartbeat(db, "maintenance-worker", "degraded" if details.get("errors") else "ok", details)
         stopping.wait(interval)
 
 

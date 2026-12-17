@@ -13,6 +13,75 @@ class FakeSettings:
         return {"rules_file": "./config/rules.yaml"} if name == "policy" else {}
 
 
+def test_threat_correlations_are_workspace_scoped_and_read_only(tmp_path):
+    db = Database(tmp_path / "correlations.db")
+    db.initialize()
+    stamp = (utc_now() - timedelta(minutes=12)).isoformat()
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO workspaces(id,name,created_by,created_at,updated_at)
+            VALUES('other','Other','test',?,?)""", (stamp, stamp))
+        for index in range(12):
+            conn.execute("""INSERT INTO soc_alerts(id,workspace_id,title,source,src_ip,dst_ip,severity,status,occurred_at,updated_at)
+                VALUES(?,?, 'test',?,'192.0.2.100',?,'high',?,?,?)""",
+                         (str(index), "default" if index < 11 else "other", "IPS" if index % 2 else "WAF",
+                          "192.0.2." + str(max(1, index-2)), "suppressed" if index == 10 else "open", stamp, stamp))
+    client = create_app(FakeSettings(), db).test_client()
+    path = "/api/v1/threat-models/correlations"
+    assert client.get(path).status_code == 401
+    headers = {"Authorization": "Bearer test-secret"}
+    data = client.get(path, headers=headers).json["data"]
+    matches = {row["model"]:row["evidence_count"] for row in data["matches"]}
+    assert matches == {"target_fanout": 7, "multi_sensor": 2}
+    assert data["sample_size"] == 10
+    assert client.get(path, headers={**headers, "X-Workspace-ID":"other"}).json["data"]["matches"] == []
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM action_outbox").fetchone()[0] == 0
+
+
+def test_manual_vmware_recovery_and_readonly_config_test(tmp_path, monkeypatch):
+    import json
+    from monitor.services.vmware_recovery import recovery_command
+
+    db = Database(tmp_path / "vmware-manual.db")
+    db.initialize()
+    stamp = utc_now().isoformat()
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO soc_assets(id,workspace_id,name,asset_type,ip,source,created_at,updated_at)
+            VALUES('vm','default','test VM','virtual','192.0.2.8','host-monitor',?,?)""", (stamp, stamp))
+        conn.execute("""INSERT INTO hosts(ip,status,last_checked_at,last_changed_at,last_probe_json)
+            VALUES('192.0.2.8','offline',?,?,'{"online":false}')""", (stamp, stamp))
+    target = {"web_revision": stamp}
+    monkeypatch.setattr("monitor.api.soc_features.recovery_target", lambda *_: target)
+    monkeypatch.setattr("monitor.api.soc_features.prepared", lambda _: True)
+    monkeypatch.setattr("monitor.services.vmware_recovery.recovery_target", lambda *_: target)
+    monkeypatch.setattr("monitor.services.vmware_recovery.prepared", lambda _: True)
+    calls = []
+    monkeypatch.setattr("monitor.api.soc_features.execute_vmware",
+                        lambda target, *, verify_only: calls.append(verify_only))
+    settings = FakeSettings()
+    client = create_app(settings, db).test_client()
+    headers = {"Authorization": "Bearer test-secret"}
+    endpoint = "/api/v1/assets/vm/vmware-recovery"
+    for _ in range(2):
+        assert client.post(endpoint + "/config/test", headers=headers).json["data"]["status"] == "verified"
+    assert calls == [True, True]
+    assert client.post(endpoint + "/restart", headers=headers,
+                       json={"reason": "blue screen", "hard_reset": "true"}).status_code == 400
+    for code in (202, 409):
+        assert client.post(endpoint + "/restart", headers=headers,
+                           json={"reason": "blue screen", "hard_reset": True}).status_code == code
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM action_outbox WHERE action_type='NOTIFY'").fetchone()[0] == 1
+        rows = conn.execute("SELECT payload_json FROM action_outbox WHERE action_type='VMWARE_RESTART'").fetchall()
+    assert len(rows) == 1
+    payload = json.loads(rows[0][0])
+    assert payload["hard_reset"] is True
+    assert recovery_command(db, settings, payload) == target
+    with db.transaction() as conn:
+        conn.execute("UPDATE hosts SET status='online' WHERE ip='192.0.2.8'")
+    assert recovery_command(db, settings, payload) is None
+
+
 def test_notification_template_preview_save_reset_and_delivery(tmp_path):
     from monitor.services import notification_templates
 
@@ -22,13 +91,22 @@ def test_notification_template_preview_save_reset_and_delivery(tmp_path):
     admin = {"Authorization": "Bearer test-secret"}
     base = "/api/v1/notification-templates"
     response = client.get(base, headers=admin)
-    assert len(response.json["data"]) == 11
+    assert len(response.json["data"]) == 12
+    for item in response.json["data"]:
+        preview = client.post(base + "/" + item["kind"] + "/preview", headers=admin,
+                              json={"text": item["default"]}).json["data"]["content"]
+        assert preview.startswith("Monitor 3.0｜")
+        assert "{{" not in preview and "（北京时间）" in preview
     assert client.get(base).status_code == 401
     path = base + "/security_event"
     original = notification_templates.payload("security_event", {
         "src_ip":"203.0.113.8", "source":"TOPSEC_WAF", "occurred_at":"2026-12-04 03:55:57",
+        "severity": "high", "decision": "BLOCK", "location": "中国/四川/成都",
     })
-    assert "来源：TOPSEC_WAF\n分类：" in original["content"]
+    assert "【日志来源】TOPSEC_WAF" in original["content"]
+    assert "【事件级别】高危" in original["content"]
+    assert "【策略判定】封禁判定" in original["content"]
+    assert "【源IP归属地】中国/四川/成都" in original["content"]
     assert client.put(path, headers=admin, json={"text":"{{webhook}}"}).status_code == 400
     text = "{{source}}\n时间：{{occurred_at}}"
     assert client.post(path + "/preview", headers=admin, json={"text":text}).json["data"]["content"] == (
@@ -103,6 +181,7 @@ def test_device_list_web_crud_requires_opt_in_and_verifies_each_operation(tmp_pa
         assert client.post(path, headers=headers, json={**payload, "target_id": "wrong"}).status_code == 409
         created = client.post(path, headers=headers, json=payload)
         assert created.json["data"]["outcome"] == "verified"
+        assert client.post(path, headers=headers, json=payload).status_code == 409
         row = client.get(path + "?target_id=default&refresh=1", headers=headers).json["data"]["rows"][0]
         update = {**payload, "ip": "192.0.2.11", "original_ip": row["ip"], "revision": row["revision"]}
         assert client.put(path, headers=headers, json={**update, "revision": "old"}).status_code == 409
@@ -114,7 +193,13 @@ def test_device_list_web_crud_requires_opt_in_and_verifies_each_operation(tmp_pa
     assert len(written) == 8
     assert client.get("/api/v1/blacklist/sync-target", headers=headers).json["data"]["enforcement"]["mode"] == "disabled"
     with db.connect() as conn:
-        assert conn.execute("SELECT COUNT(*) FROM action_outbox").fetchone()[0] == 0
+        import json
+        actions = conn.execute("SELECT action_type,payload_json FROM action_outbox").fetchall()
+        assert len(actions) == 1 and actions[0]["action_type"] == "NOTIFY"
+        notice = json.loads(actions[0]["payload_json"])
+        assert "封禁成功（已回读确认）" in notice["content"]
+        assert "192.0.2.10" in notice["content"]
+        assert "人工封禁 · 192.0.2.1" in notice["content"]
         assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE action='device_list_verified'").fetchone()[0] == 6
 
     def unverified(*args, **kwargs):
@@ -124,6 +209,54 @@ def test_device_list_web_crud_requires_opt_in_and_verifies_each_operation(tmp_pa
     response = client.post(black, headers=headers, json=payload)
     assert response.status_code == 502
     assert response.json["error"]["code"] == "DEVICE_RESULT_UNKNOWN"
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM action_outbox").fetchone()[0] == 1
+
+    monkeypatch.setattr(FixtureFirewall, "verified_items", unverified)
+    response = client.post(black, headers=headers, json=payload)
+    assert response.status_code == 502
+    assert response.json["error"]["code"] == "DEVICE_PRECHECK_FAILED"
+    assert "未写入" in response.json["error"]["message"]
+    assert len(written) == 8
+
+
+def test_web_automatic_enforcement_only_claims_new_tasks_and_can_be_disabled(tmp_path):
+    from monitor.common.config import Settings
+    from monitor.workers.action_worker import claim, recheck_enforcement
+
+    db = Database(tmp_path / "automatic-firewall.db")
+    db.initialize()
+    settings = Settings({"api": {"admin_token": "test-secret"}, "firewall": {
+        "mode": "disabled", "host": "192.0.2.1"}}, tmp_path / "config/base.yaml")
+    client = create_app(settings, db).test_client()
+    admin = {"Authorization": "Bearer test-secret"}
+    switch = "/api/v1/blacklist/automatic-enforcement"
+    target = {"enabled": True, "target_id": "default", "target_host": "192.0.2.1", "target_port": 22}
+
+    def add(ip):
+        response = client.post("/api/v1/blacklist", headers=admin, json={"ip": ip, "reason": "fixture"})
+        assert response.status_code == 201
+        return response.json["data"]["id"]
+
+    historical = add("192.0.2.10")
+    assert client.put(switch, headers=admin, json=target, base_url="http://192.0.2.1").status_code == 403
+    assert client.put(switch, headers=admin, json={**target, "target_port": 2222}).status_code == 409
+    enabled = client.put(switch, headers=admin, json=target).json["data"]
+    cutoff = enabled["enabled_at"]
+    assert client.put(switch, headers=admin, json=target).json["data"]["enabled_at"] == cutoff
+    status = client.get("/api/v1/blacklist/sync-target", headers=admin).json["data"]
+    assert status["backlog"]["block_jobs"] == status["backlog"]["entries"] == 1
+    assert status["enforcement"]["mode"] == "live" and not status["enforcement"]["worker_ready"]
+    assert claim(db, "fixture", 60, "live", "default", cutoff) is None
+    fresh = add("192.0.2.11")
+    job = claim(db, "fixture", 60, "live", "default", cutoff)
+    assert job["aggregate_id"] == fresh
+    assert recheck_enforcement(db, settings, job, {"ip": "192.0.2.11", "minutes": 1440}, "default", "live", cutoff)
+    assert client.put(switch, headers=admin, json={"enabled": False}).json["data"]["enabled"] is False
+    assert not recheck_enforcement(db, settings, job, {"ip": "192.0.2.11", "minutes": 1440}, "default", "live", cutoff)
+    with db.connect() as conn:
+        rows = dict(conn.execute("SELECT aggregate_id,status FROM action_outbox").fetchall())
+    assert rows == {historical: "pending", fresh: "cancelled"}
 
 
 def test_web_local_list_deletion_cancels_only_unattempted_blacklist_actions(tmp_path):
@@ -184,7 +317,7 @@ def test_web_white_list_delete_preserves_device_mirror_and_allows_readding(tmp_p
 
 def test_async_discovery_is_scoped_and_saves_results(tmp_path,monkeypatch):
     import time
-    monkeypatch.setattr('monitor.api.soc_features.ping',lambda *a,**kw:(True,0.0,1.0,'simulated'))
+    monkeypatch.setattr('monitor.api.soc_features.ping',lambda *a,**kw:(True,0.0,1.0,'ttl=254'))
     monkeypatch.setattr('monitor.api.soc_features.tcp_connect',lambda *a,**kw:(False,'simulated'))
     db=Database(tmp_path/'async.db');db.initialize()
     app=create_app(FakeSettings(),db);client=app.test_client()
@@ -198,6 +331,7 @@ def test_async_discovery_is_scoped_and_saves_results(tmp_path,monkeypatch):
         time.sleep(.01)
     assert state['status']=='completed',state
     assert state['result']['created']==2
+    assert all(a['asset_type']=='network' and a['ttl']==254 for a in state['result']['assets'])
     assert client.get('/api/v1/assets/discovery-jobs/'+job_id,headers={**headers,'X-Workspace-ID':'other'}).status_code==404
     app.extensions['discovery_jobs'].executor.shutdown(wait=True)
 
@@ -423,14 +557,15 @@ def test_dashboard_assets_are_packaged_and_csp_compatible(tmp_path):
     assert batch_css.status_code == batch_script.status_code == 200
     assert automation_css.status_code == automation_script.status_code == 200
     assert soc_css.status_code == soc_script.status_code == 200
-    assert "\u5b89\u5168\u8fd0\u8425\u4e2d\u5fc3" in page.get_data(as_text=True)
-    assert '<script src="/dashboard.js?v=local-list-controls" defer></script>' in page.get_data(as_text=True)
-    assert '<link rel="stylesheet" href="/dashboard.css?v=notification-templates">' in page.get_data(as_text=True)
-    assert client.get('/dashboard.js?v=local-list-controls').status_code == 200
-    assert '<script src="/dashboard-batch.js?v=review-columns" defer></script>' in page.get_data(as_text=True)
-    assert '<script src="/automation.js?v=playbook-fields" defer></script>' in page.get_data(as_text=True)
-    assert '<script src="/soc-features.js?v=offline-geo-upload" defer></script>' in page.get_data(as_text=True)
-    assert '<link rel="stylesheet" href="/soc-features.css?v=log-source-registry">' in page.get_data(as_text=True)
+    assert "云枢安全运营平台" in page.get_data(as_text=True)
+    assert '<script src="/dashboard.js?v=yunshu69" defer></script>' in page.get_data(as_text=True)
+    assert '<link rel="stylesheet" href="/dashboard.css?v=yunshu68">' in page.get_data(as_text=True)
+    assert client.get('/dashboard.js?v=yunshu69').status_code == 200
+    assert '<script src="/dashboard-batch.js?v=yunshu66" defer></script>' in page.get_data(as_text=True)
+    assert '<script src="/automation.js?v=yunshu71" defer></script>' in page.get_data(as_text=True)
+    assert '<script src="/soc-features.js?v=yunshu72" defer></script>' in page.get_data(as_text=True)
+    assert 'vmwareFallbackToggle' in soc_script.get_data(as_text=True)
+    assert '<link rel="stylesheet" href="/soc-features.css?v=yunshu62">' in page.get_data(as_text=True)
     assert "reviewSelectAll" in page.get_data(as_text=True)
     assert "data-batch-review" in page.get_data(as_text=True)
     assert "<script>" not in page.get_data(as_text=True)
@@ -451,9 +586,9 @@ def test_dashboard_assets_are_packaged_and_csp_compatible(tmp_path):
     display_ui_fix = client.get("/display-ui-fix.js")
     assert display.status_code == screen.status_code == display_css.status_code == display_js.status_code == 200
     assert display_ui_fix.status_code == 200
-    assert '<script src="/display.js?v=vpn-tunnel-activity" defer></script>' in display.get_data(as_text=True)
+    assert '<script src="/display.js?v=69" defer></script>' in display.get_data(as_text=True)
     assert '<script src="/display-ui-fix.js" defer></script>' not in display.get_data(as_text=True)
-    assert 'class="trend-bar"' in display_js.get_data(as_text=True)
+    assert 'class="trend-line"' in display_js.get_data(as_text=True)
     assert 'style=' not in display_js.get_data(as_text=True)
     assert "trend-height-" in display_ui_fix.get_data(as_text=True)
     assert "实时安全态势感知" in display.get_data(as_text=True)
@@ -710,7 +845,7 @@ def test_alerts_include_location_destination_and_support_batch_status(tmp_path):
                    src_ip,dst_ip,category,vendor_category,severity,attributes_json)
                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (event_id, f"hash-{index}", "TOPSEC_WAF", "waf-1", timestamp, timestamp, "attack",
-                 "203.0.113.8", "192.0.2.20", "WEB_ATTACK", "SQL", "high", "{}"),
+                 "8.8.8.8", "192.0.2.20", "WEB_ATTACK", "SQL", "high", '{"source_location":"UNKNOWN"}'),
             )
             conn.execute(
                 """INSERT INTO policy_decisions(id,event_id,decision,rule_id,reason,window_count,location,created_at)
@@ -722,6 +857,8 @@ def test_alerts_include_location_destination_and_support_batch_status(tmp_path):
     alerts = client.get("/api/v1/alerts?page_size=10", headers=headers).get_json()["data"]
     assert len(alerts) == 2
     assert alerts[0]["source_location"] == "中国/四川/成都"
+    events = client.get("/api/v1/events?page_size=10", headers=headers).get_json()["data"]
+    assert all(event["source_location"] == "中国/四川/成都" for event in events)
     assert alerts[0]["dst_ip"] == "192.0.2.20"
     updated = client.post("/api/v1/alerts/batch-status", headers=headers, json={
         "ids": [row["id"] for row in alerts], "status": "closed", "reason": "批量确认为已处置",
@@ -953,7 +1090,14 @@ def test_display_overview_is_authenticated_and_sanitized(tmp_path):
                       headers={"Authorization": "Bearer test-secret"}).status_code == 200
     data = response.get_json()["data"]
     assert set(data) == {"totals", "hourly", "sources", "categories", "geography",
-                         "risks", "sites", "generated_at"}
+                         "risks", "sites", "generated_at", "soc_center", "can_set_center"}
+    wall_url = "/api/v1/display/overview?view=wall"
+    assert client.get(wall_url).status_code == 401
+    wall = client.get(wall_url, headers={"Authorization": "Bearer test-secret"}).get_json()["data"]
+    assert set(wall) == {"hourly", "geography", "totals", "soc_center", "can_set_center", "generated_at"}
+    for field in ("hourly", "geography", "soc_center", "can_set_center"):
+        assert wall[field] == data[field]
+    assert wall["totals"] == {k: data["totals"][k] for k in ("asset_groups", "unlocated_events")}
     discovered = next(item for item in data["sources"] if item["device_ip"] == "192.0.2.21")
     assert discovered["display_name"] == "192.0.2.21 · 华三安全设备"
     assert discovered["sample_events"] == 300
@@ -984,10 +1128,26 @@ def test_dead_action_retry_is_authorized_and_audited(tmp_path):
                VALUES('a1','NOTIFY','notification','n1','{}','retry-test','dead',?,?,?,'network',8)""",
             (now, now, now),
         )
+        conn.execute("""INSERT INTO soc_assets(id,workspace_id,name,asset_type,ip,source,created_at,updated_at)
+            VALUES('vm','default','VM','virtual','192.0.2.8','host-monitor',?,?)""", (now, now))
+        conn.execute("""INSERT INTO hosts(ip,status,last_checked_at,last_changed_at)
+            VALUES('192.0.2.8','online',?,?)""", (now, now))
+        conn.execute("""INSERT INTO action_outbox(id,action_type,aggregate_type,aggregate_id,payload_json,
+            idempotency_key,status,available_at,created_at,updated_at)
+            VALUES('v1','VMWARE_RESTART','vmware_recovery','vm','{"ip":"192.0.2.8"}','vm-retry','dead',?,?,?)""",
+                     (now, now, now))
     client = create_app(FakeSettings(), db).test_client()
     assert client.get("/api/v1/actions").status_code == 401
     headers = {"Authorization": "Bearer test-secret"}
-    assert client.get("/api/v1/actions?status=dead", headers=headers).status_code == 200
+    dead = client.get("/api/v1/actions?status=dead", headers=headers)
+    assert dead.status_code == 200
+    assert any(r["task_ip"] == "192.0.2.8" and r["updated_at"] for r in dead.json["data"])
+    assert {row["id"]: row["asset_probe_status"] for row in dead.json["data"]} == {"a1": None, "v1": "online"}
+    assert client.post("/api/v1/actions/v1/retry", headers=headers, json={"reason": "fixture"}).status_code == 409
+    with db.transaction() as conn:
+        conn.execute("UPDATE hosts SET last_checked_at=?", ((utc_now() - timedelta(minutes=11)).isoformat(),))
+    old = client.get("/api/v1/actions?action_type=VMWARE_RESTART", headers=headers)
+    assert old.json["data"][0]["asset_probe_status"] is None
     assert client.post("/api/v1/actions/a1/retry", headers=headers, json={}).status_code == 400
     retried = client.post("/api/v1/actions/a1/retry", headers=headers, json={"reason": "provider recovered"})
     assert retried.status_code == 200
@@ -1013,3 +1173,225 @@ def test_authenticated_endpoint_rate_limit(tmp_path):
     limited = client.get("/api/v1/whitelist", headers=headers)
     assert limited.status_code == 429
     assert limited.headers["Retry-After"] == "60"
+
+def test_active_syslog_edit(tmp_path):
+    db = Database(tmp_path / "active.db")
+    db.initialize()
+    stamp = utc_now().isoformat()
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO discovered_devices(id,source_ip,status,parser,source,log_glob,
+                     first_seen_at,last_seen_at,confirmed_at) VALUES('demo','192.0.2.21','active',
+                     'h3c_security','H3C_SECURITY','/home/syslog/192.0.2.21/*.log',?,?,?)""", (stamp,stamp,stamp))
+    client = create_app(FakeSettings(), db).test_client()
+    path = "/api/v1/log-inputs/devices/discovery:demo"
+    headers = {"Authorization":"Bearer test-secret"}
+    data = {"name":"H3C", "parser":"h3c_waf"}
+    assert client.put(path, headers=headers, json=dict(data, log_mask="*")).status_code == 400
+    assert client.put(path, headers=headers, json=data).status_code == 200
+    with db.connect() as conn:
+        assert tuple(conn.execute("SELECT name,parser,status FROM discovered_devices").fetchone()) == ("H3C","h3c_waf","active")
+
+def test_risk_feed_filters_only_visible_rows(tmp_path):
+    db = Database(tmp_path / "feed.db")
+    db.initialize()
+    stamp = utc_now().isoformat()
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO whitelist_entries(network,reason,created_at) VALUES(?,?,?)", ("8.8.8.8/32","trusted",stamp))
+        for ip in ("8.8.8.8","1.1.1.1","10.40.90.90"):
+            conn.execute("""INSERT INTO security_events(id,raw_hash,source,device_id,occurred_at,received_at,
+                event_type,src_ip,category,vendor_category,severity,attributes_json)
+                VALUES(?,?,'WAF','demo',?,?,'attack',?,'scan','scan','high','{}')""",(ip,ip,stamp,stamp,ip))
+            conn.execute("""INSERT INTO policy_decisions(id,event_id,decision,rule_id,rule_version,reason,
+                window_count,location,created_at) VALUES(?,?,'OBSERVE','demo',1,'demo',1,'UNKNOWN',?)""",(ip,ip,stamp))
+    client = create_app(FakeSettings(), db).test_client()
+    headers = {"Authorization":"Bearer test-secret"}
+    rule = {"id":"hide-trusted-risk-sources","name":"实时风险过滤 · 内网、保留地址及有效白名单","enabled":True,"priority":100,"trigger":"risk_feed","match":{"source_scope":["internal","whitelist"]},"actions":[{"type":"hide_risk","reason":"仅在实时风险中隐藏，事件及告警留存"}]}
+    assert client.put('/api/v1/playbooks/'+rule['id'],json=rule,headers=headers).status_code == 200
+    feed = client.get('/api/v1/soc/brain?part=summary',headers=headers).json['data']['risks']
+    assert [x['src_ip'] for x in feed] == ['1.1.1.1']
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM soc_alerts WHERE status='open'").fetchone()[0] == 3
+
+def test_public_wall_geography():
+    import sqlite3
+    from monitor.services.wall_map import wall_geography
+    with sqlite3.connect(":memory:") as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            CREATE TABLE soc_alerts(src_ip, event_id, occurred_at);
+            CREATE TABLE ip_geo_cache(ip,country,region,city);
+            CREATE TABLE policy_decisions(event_id,location,decision,created_at);
+            INSERT INTO soc_alerts VALUES ('10.40.90.90',1,5),('192.0.2.1',1,5),('100.64.0.1',1,5),
+              ('8.8.8.8',2,5),('8.8.8.8',2,6),('1.1.1.1',3,5),('9.9.9.9',4,5);
+            INSERT INTO policy_decisions VALUES (1,'中国/四川/成都市','OBSERVE',1),
+              (2,'中国/广东/广州市','OBSERVE',1),(3,'China/Guangdong/Guangzhou','OBSERVE',1);
+        """)
+        points, unknown = wall_geography(conn, 1)
+        assert unknown == 1
+        assert len(points) == 1 and points[0]["events"] == 3 and points[0]["sources"] == 2
+        assert 112 < points[0]["lon"] < 115
+
+def test_expired_blacklist_cleanup(tmp_path):
+    db = Database(tmp_path / "expired.db")
+    db.initialize()
+    client = create_app(FakeSettings(), db).test_client()
+    headers = {"Authorization":"Bearer test-secret"}
+    path = '/api/v1/blacklist/expired/'
+    ids = [client.post('/api/v1/blacklist', headers=headers,
+                       json={'ip':f'192.0.2.{i}','reason':'fixture'}).json['data']['id'] for i in range(1,7)]
+    with db.transaction() as conn:
+        conn.execute("UPDATE blacklist_entries SET desired_expires_at='2020-01-01T00:00:00+00:00' WHERE id<>?",(ids[5],))
+        conn.execute("UPDATE action_outbox SET attempts=1 WHERE aggregate_id=?",(ids[2],))
+        conn.execute("UPDATE action_outbox SET status='running' WHERE aggregate_id=?",(ids[3],))
+        conn.execute("""INSERT INTO firewall_list_entries(id,list_type,direction,ip,synced_at)
+                     VALUES('kept','blacklist','src','192.0.2.5',?)""",(utc_now().isoformat(),))
+    assert client.post(path+'cleanup',json={}).status_code == 401
+    def preview():
+        return client.get(path+'preview', headers=headers).json['data']
+    before = preview()
+    assert before['count']==before['actions']==2
+    with db.transaction() as conn:
+        conn.execute("UPDATE blacklist_entries SET desired_expires_at='2099-01-01T00:00:00Z' WHERE id=?",(ids[1],))
+    assert client.post(path+'cleanup',headers=headers,json=before).status_code==409
+    updated=preview()
+    assert updated['count']==1
+    result=client.post(path+'cleanup',headers=headers,json=updated)
+    assert result.json['data']=={'deleted':1,'cancelled_actions':1}
+    assert preview()['count']==0
+    with db.connect() as conn:
+        assert {row[0] for row in conn.execute("SELECT id FROM blacklist_entries")}==set(ids[1:])
+        assert conn.execute("SELECT status FROM action_outbox WHERE aggregate_id=?",(ids[0],)).fetchone()[0]=='cancelled'
+        assert conn.execute("SELECT COUNT(*) FROM firewall_list_entries").fetchone()[0]==1
+        assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE action='delete_local'").fetchone()[0]==1
+
+
+def test_manual_blacklist_duplicate_and_description(tmp_path):
+    import json
+    db = Database(tmp_path / "duplicate.db")
+    db.initialize()
+    client = create_app(FakeSettings(), db).test_client()
+    headers = {"Authorization": "Bearer test-secret"}
+    url = "/api/v1/blacklist"
+    body = {"ip": "192.0.2.15", "minutes": 1440, "description": "Desk-01", "reason": "审计说明"}
+    def post(**values):
+        return client.post(url, headers=headers, json={**body, **values})
+    assert post(description="invalid ;").status_code == 400
+    for i, direction in enumerate(["dst", "src"]):
+        ip = f"192.0.2.{i+1}"
+        with db.transaction() as conn:
+            conn.execute("INSERT INTO firewall_list_entries(id,list_type,direction,ip,synced_at) VALUES(?,?,?,?,?)",
+                         (direction, "blacklist", direction, ip, utc_now().isoformat()))
+        assert post(ip=ip).status_code == 409
+    assert post().status_code == 201
+    assert post().status_code == 409
+    with db.connect() as conn:
+        tasks = conn.execute("SELECT payload_json FROM action_outbox WHERE action_type='BLOCK'").fetchall()
+        assert len(tasks) == 1 and json.loads(tasks[0][0])["description"] == "Desk-01"
+    assert client.get(url+"?q=Desk-01", headers=headers).json["data"][0]["description"] == "Desk-01"
+
+
+def test_manual_huawei_checks_existing_and_verifies_result():
+    from unittest.mock import Mock
+    import pytest
+    from monitor.infrastructure.providers import HuaweiActionProvider
+    from monitor.common.errors import ExternalServiceError
+    provider = HuaweiActionProvider({}, "fixture")
+    provider.client = Mock()
+    body = dict(ip="192.0.2.15", category="MANUAL", minutes=1440, description="Desk-01")
+    row = dict(ip=body["ip"], direction="dst", reason="Manual", protocol="any", age_time="1440", description="Desk-01")
+    provider.client.verified_items.return_value = [row]
+    with pytest.raises(ValueError):
+        provider.apply(body)
+    provider.client.write_list_item.assert_not_called()
+    provider.client.verified_items.return_value = []
+    row["direction"] = "src"
+    provider.client.write_list_item.return_value = [{**row, "description": "wrong"}]
+    with pytest.raises(ExternalServiceError):
+        provider.apply(body)
+    provider.client.write_list_item.return_value = [row]
+    provider.apply(body)
+    provider.client.write_list_item.assert_called_with("blacklist", body["ip"], minutes=1440, description="Desk-01")
+
+
+def test_block_web_save_replay(tmp_path):
+    db = Database(tmp_path / "web-block.db")
+    db.initialize()
+    client = create_app(FakeSettings(),db).test_client()
+    headers = {"Authorization":"Bearer test-secret"}
+    rule = {"id":"block-demo","enabled":False,"trigger":"event_received","match":{"count_gte":100},
+            "actions":[{"type":"BLOCK","duration_minutes":1440,"reason":"test"}]}
+    assert client.put("/api/v1/playbooks/block-demo",headers=headers,json={"definition":rule}).status_code == 200
+    result = client.post("/api/v1/playbooks/replay",headers=headers,json={"definition":rule})
+    assert result.json["data"]["analysis_only"]
+    with db.connect() as conn:
+        assert not conn.execute("SELECT 1 FROM action_outbox").fetchone()
+
+
+def test_review_pending_history(tmp_path):
+    db=Database(tmp_path/'history.db')
+    db.initialize()
+    client=create_app(FakeSettings(),db).test_client()
+    headers={'Authorization':'Bearer test-secret'}
+    with db.transaction() as c:
+        for status in ['open','claimed','rejected','approved','closed']:
+            c.execute("insert into security_events(id,raw_hash,source,device_id,occurred_at,received_at,event_type,src_ip,category,severity) values(?,?,'demo','demo','2026-12-15','2026-12-15','alert','192.0.2.1','test','high')",(status,status))
+            c.execute("insert into review_cases(id,dedup_key,event_id,ip,category,source,status,count,reason,created_at,updated_at) values(?,?,?,'192.0.2.1','test','demo',?,1,'test','2026-12-15','2026-12-15')",(status,)*4)
+    def states(key):
+        return {r['status'] for r in client.get('/api/v1/reviews?status='+key,headers=headers).json['data']}
+    assert states('pending')=={'open','claimed'}
+    assert states('handled')=={'rejected','approved','closed'}
+    assert len(states('all'))==5
+    assert client.post('/api/v1/reviews/rejected/approve',headers=headers,json={'reason':'test'}).status_code==409
+    assert client.post('/api/v1/reviews/open/reject',headers=headers,json={'reason':'test'}).status_code==200
+    assert states('pending')=={'claimed'}
+
+def test_soc_center_config(tmp_path, monkeypatch):
+    import pytest
+    from monitor.services import soc_center
+
+    db = Database(tmp_path / "center.db")
+    db.initialize()
+    client = create_app(FakeSettings(), db).test_client()
+    headers = {"Authorization": "Bearer test-secret"}
+    url = "/api/v1/display/center"
+    def overview():
+        return client.get("/api/v1/display/overview", headers=headers).get_json()["data"]["soc_center"]
+
+    assert overview() is None
+    assert client.put(url, json={"mode": "auto"}).status_code == 401
+    html = '<li class="w-geo"><span>经纬度</span><div class="val">30.658529, 104.075546</div></li>'
+    pos = soc_center.parse_ipip(html)
+    assert pos == {"lat": 30.658529, "lon": 104.075546}
+    for bad in (html.replace("w-geo", "other"), html.replace("30.658529","99"), "no position"):
+        with pytest.raises(ValueError):
+            soc_center.parse_ipip(bad)
+    monkeypatch.setattr(soc_center, "locate", lambda: pos)
+    auto = client.put(url, json={"mode":"auto"}, headers=headers).get_json()["data"]
+    assert auto["mode"] == "auto" and auto["lat"] == pos["lat"]
+    def fail():
+        raise ValueError("no result")
+    monkeypatch.setattr(soc_center, "locate", fail)
+    assert client.put(url, json={"mode":"auto"}, headers=headers).status_code == 502
+    assert overview() == auto
+    for value in (None, False, "90", -91):
+        assert client.put(url, json={"mode":"manual","lat":value,"lon":50}, headers=headers).status_code == 400
+    manual = client.put(url, json={"mode":"manual","lat":-15,"lon":-160}, headers=headers).get_json()["data"]
+    monkeypatch.setattr(soc_center, "locate", lambda: pos)
+    soc_center._refresh(db, auto)
+    assert overview() == manual
+
+
+def test_storage_integrity_error_is_not_an_authentication_error(tmp_path):
+    import sqlite3
+    db = Database(tmp_path / 'integrity.db')
+    db.initialize()
+    app = create_app(FakeSettings(), db)
+
+    @app.get('/test-storage-error')
+    def broken():
+        raise sqlite3.DatabaseError('database disk image is malformed: private-detail')
+
+    response = app.test_client().get('/test-storage-error')
+    assert response.status_code == 503
+    assert response.json['error']['code'] == 'DATABASE_INTEGRITY'
+    assert 'private-detail' not in response.get_data(as_text=True)

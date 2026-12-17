@@ -19,6 +19,7 @@ from monitor.common.log_inputs import (
     is_canonical_log_file, is_vpn_device, vpn_collection_seconds,
 )
 from monitor.domain.models import utc_now
+from monitor.services.notification_templates import payload as notification_payload, readable_time
 from monitor.plugins.builtins import create_registry
 from monitor.sources import FileTailSource
 from monitor.parsers.vendor_time import syslog_time
@@ -34,14 +35,6 @@ LOGOUT = re.compile(
     r"Virtual IP=\s*(?P<vip>\d{1,3}(?:\.\d{1,3}){3}),.*?"
     r"Client IP=(?P<ip>\d{1,3}(?:\.\d{1,3}){3}),.*?"
     r"Logout Reason=(?P<reason>[^)]+)", re.I)
-VPN_ACTIVITY = re.compile(
-    r"SESSION_(?:TEARDOWN|SETUP).*?SourceIP=(?P<vip>\d{1,3}(?:\.\d{1,3}){3}),.*?"
-    r"UserName=(?P<user>[^,\s]+)", re.I)
-VPN_TUNNEL_FLOW = re.compile(
-    r"SESSION_(?:TEARDOWN|SETUP)\b.*?[(:,]\s*SourceIP\s*=\s*(\d{1,3}(?:\.\d{1,3}){3})\s*,"
-    r".*?,\s*PolicyName\s*=[^,;)]*SSLVPN", re.I)
-
-
 @lru_cache(maxsize=4)
 def parse_tunnel_network(value: str) -> ipaddress.IPv4Network:
     return ipaddress.IPv4Network(value, strict=False)
@@ -63,14 +56,30 @@ def tunnel_address(value: str) -> str | None:
     return None
 
 
+FLOW_KIND = re.compile(r"\b(?:SESSION_(?:TEARDOWN|SETUP)|POLICYPERMIT|POLICYHIT|POLICY_HIT)\b", re.I)
+FLOW_IP = re.compile(r"(?:^|[\s(:,;])(?:source|src)[-_ ]?ip\s*=\s*(\d{1,3}(?:\.\d{1,3}){3})(?=[\s,;)]|$)", re.I)
+FLOW_USER = re.compile(r"(?:^|[\s(:,;])(?:(?:source|src|vpn)[-_ ]?)?user(?:[-_ ]?name)?\s*=\s*([^,;)\s]+)", re.I)
+FLOW_RULE = re.compile(r"(?:^|[\s(:,;])(?:policy|rule)[-_ ]?name\s*=\s*[^,;)]*SSLVPN", re.I)
+
+
 def tunnel_flow_address(line: str) -> str | None:
-    match = VPN_TUNNEL_FLOW.search(line)
-    return tunnel_address(match[1]) if match else None
+    if not FLOW_KIND.search(line) or not FLOW_RULE.search(line):
+        return None
+    field = FLOW_IP.search(line)
+    return tunnel_address(field[1]) if field else None
 
 
-def named_activity(line: str) -> re.Match | None:
-    match = VPN_ACTIVITY.search(line)
-    return match if match and tunnel_address(match["vip"]) else None
+def named_activity(line: str) -> tuple[str, str] | None:
+    """Require an explicit source account. Shared policy labels never identify users."""
+    field = FLOW_USER.search(line)
+    if not field:
+        return None
+    user = field[1].removesuffix(".").strip('"')
+    if not user.isprintable() or len(user)>128 or user.casefold() in {
+            "-", "--", "unknown", "none", "null", "n/a", "anonymous", "未认证", "未知"}:
+        return None
+    vip = tunnel_flow_address(line)
+    return (user, vip) if vip else None
 
 
 def vpn_log_time(line: str) -> datetime:
@@ -116,8 +125,8 @@ def process_line(db, geo, device_id: str, line: str, *, notify_duplicates: bool 
                     and (previous["last_seen_at"] or previous["login_at"]) >= login_at):
                 conn.execute(
                     """UPDATE vpn_sessions SET client_ip=?,location=?,login_at=?,
-                    session_origin='audit+activity',device_id=? WHERE id=?""",
-                    (ip, location, login_at, device_id, previous["id"]),
+                    session_origin='audit+activity',device_id=?,session_key=? WHERE id=?""",
+                    (ip, location, login_at, device_id, key, previous["id"]),
                 )
                 return
             if previous and previous["login_at"] > login_at:
@@ -134,15 +143,18 @@ def process_line(db, geo, device_id: str, line: str, *, notify_duplicates: bool 
                 VALUES(?,?,?,?,?,?,'active',?,?, 'login',?)""",
                 (str(uuid.uuid4()), key, user, ip, vip, login_at, location, login_at, device_id),
             )
-            if notify_duplicates and previous and (previous["client_ip"] != ip or previous["virtual_ip"] != vip):
+            if notify_duplicates and previous and previous["client_ip"] and (previous["client_ip"] != ip or previous["virtual_ip"] != vip):
                 from monitor.services.event_service import EventService
                 reason = "不同公网 IP 登录，疑似账号共享" if previous["client_ip"] != ip else "重复登录且旧会话未正常注销"
                 EventService._enqueue(
                     conn, "NOTIFY", "vpn", user,
-                    {"content": (
-                        f"VPN 账号重复登录\n用户: {user}\n原因: {reason}\n"
-                        f"原会话: {previous['client_ip']} → {previous['virtual_ip']} ({previous['location']})\n"
-                        f"新会话: {ip} → {vip} ({location})")},
+                    notification_payload("vpn_duplicate", {
+                        "username": user, "reason": reason, "time": readable_time(login_at),
+                        "old_session": (f"公网IP：{previous['client_ip'] or '--'}\n"
+                                        f"虚拟IP：{previous['virtual_ip'] or '--'}\n"
+                                        f"归属地：{previous['location'] or '--'}"),
+                        "new_session": f"公网IP：{ip or '--'}\n虚拟IP：{vip or '--'}\n归属地：{location or '--'}",
+                    }),
                     f"vpn:duplicate:{user}:{key}", 60,
                 )
     elif match := LOGOUT.search(line):
@@ -170,8 +182,7 @@ def process_line(db, geo, device_id: str, line: str, *, notify_duplicates: bool 
                          VALUES(?,?,?,?,?,?,?,'closed','UNKNOWN',?,'logout',?)""",
                          (str(uuid.uuid4()), logout_key, user, ip, vip, now, now, now, device_id))
     elif "SSLVPN" in line.upper() and (match := named_activity(line)):
-        user, vip = (value.strip() for value in match.group("user", "vip"))
-        user = user.removesuffix(".")
+        user, vip = match
         seen_at = vpn_log_time(line).isoformat()
         key = hashlib.sha256(f"activity:{device_id}:{user}:{vip}".encode()).hexdigest()
         with db.transaction(immediate=True, retries=8) as conn:
@@ -207,6 +218,8 @@ def process_line(db, geo, device_id: str, line: str, *, notify_duplicates: bool 
                 status,location,last_seen_at,session_origin,device_id)
                 VALUES(?,?,?,?,?,?,'active',?,?,'activity',?)
                 ON CONFLICT(session_key) DO UPDATE SET status='active',logout_at=NULL,session_origin='activity',
+                login_at=CASE WHEN vpn_sessions.status='closed' THEN excluded.login_at
+                              ELSE MIN(vpn_sessions.login_at,excluded.login_at) END,
                 client_ip=excluded.client_ip,
                 location=excluded.location,device_id=excluded.device_id,
                 last_seen_at=MAX(COALESCE(vpn_sessions.last_seen_at,vpn_sessions.login_at),excluded.last_seen_at)""",
@@ -346,7 +359,7 @@ def reconcile_recent_activity(db, geo, device_id: str, pattern: str, timeout_sec
                 if not cutoff <= seen_at <= now + timedelta(seconds=60):
                     continue
                 if match:
-                    key = match.group('user', 'vip')
+                    key = match
                     if key not in latest_activity or seen_at > latest_activity[key][0]:
                         latest_activity[key] = (seen_at, line)
                 if tunnel_ip:

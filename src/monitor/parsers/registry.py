@@ -36,4 +36,6 @@ for _name, _factory in BUILTINS.items():
 
 def get_parser(name: str):
     factory = REGISTRY.load("parsers", name)
-    return factory()
+    from .mixed import MixedParser
+    parser = factory()
+    return MixedParser(name, parser) if name in BUILTINS else parser

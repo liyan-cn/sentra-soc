@@ -49,3 +49,44 @@
 @media(max-width:540px) {
   #playbooks .automation-summary, #playbooks .playbook-toolbar { grid-template-columns:1fr; }
 }
+
+/* Device access follows its panel width, including when the sidebar is open. */
+.access-panel{container-type:inline-size;min-width:0}
+#fleetTotal,.access-foot,.access-info,.access-row small{color:#98b5c3;font-size:12px;font-weight:400}
+#fleetTotal{margin-inline-start:8px}
+.access-filter,.access-foot{display:flex;gap:12px;align-items:end;flex-wrap:wrap;padding:12px 16px}
+.access-filter label{display:grid;gap:6px;flex:1 1 130px;min-width:0;margin:0;color:#a3c0cf;font-size:12px}
+.access-filter label:first-child{flex:2 1 230px}
+.access-filter :is(input,select,button){height:36px;min-height:36px;min-width:0;margin:0;padding:5px 10px}
+.access-filter :is(input,select){width:100%}
+.access-row{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1.12fr) 78px 84px minmax(0,1fr) minmax(0,1.1fr) minmax(0,1.15fr) 226px;gap:10px;align-items:center;padding:9px 14px;border-top:1px solid #193546;font-size:13px;line-height:1.5;font-variant-numeric:tabular-nums}
+.access-row>div{min-width:0;overflow-wrap:anywhere}
+.access-head{background:#112633;color:#bddbea;font-size:12px;font-weight:650}
+.access-row small{display:block;margin-top:2px}
+.access-row .badge,.access-actions button,.access-health{white-space:nowrap}
+.access-health{color:#ffd293}
+.access-health.healthy{color:#54dfbe}
+.access-actions{display:flex;gap:5px;flex-wrap:wrap}
+.access-actions button,.access-foot button{padding:4px 6px;min-height:28px;height:auto;margin:0;font-size:12px;line-height:1.4}
+.access-foot{align-items:center;justify-content:space-between;border-top:1px solid #193546}
+.access-info{padding:12px 16px;line-height:1.7}
+.access-info summary{cursor:pointer;color:#b6d6e4}
+#accessContent{padding:12px 16px;overflow-wrap:anywhere;line-height:1.6}
+#fleetNew[hidden]{display:none}
+@container (max-width:1180px){
+ .access-row{grid-template-columns:minmax(0,1.3fr) minmax(0,1.1fr) 65px 76px 84px 97px 95px 132px;gap:7px;padding:9px 10px}
+ .access-actions button{flex:1 1 58px}
+}
+@container (max-width:879px){
+ .access-row{grid-template-columns:repeat(4,minmax(0,1fr));align-items:start;gap:12px;padding:14px}
+ .access-head{display:none}
+ .access-row [role=cell]:before{content:attr(data-field);display:block;color:#8eafc1;font-size:11px;margin-bottom:4px}
+}
+@container (max-width:610px){
+ .access-row{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .access-row [role=cell]:last-child{grid-column:1/-1}
+ .access-panel .panel-head{flex-wrap:wrap;gap:8px}
+ .access-filter label:first-child{flex-basis:100%}
+}
+
+.access-row .audit-link{display:block;color:var(--accent,#34e3d3);font-size:12px;line-height:1.6;min-height:22px;height:auto;padding:0;margin:0;border:none;background:none;white-space:nowrap}

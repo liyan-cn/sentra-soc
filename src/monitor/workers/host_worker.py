@@ -28,7 +28,7 @@ def ping(ip: str, count: int = 4, timeout_seconds: int = 2,
     """Probe a host and return online, loss ratio, average latency and raw detail."""
     command = (["ping", "-n", str(count), "-w", str(timeout_seconds * 1000), ip]
                if platform.system() == "Windows" else
-               ["ping", "-c", str(count), "-W", str(timeout_seconds), "-q", ip])
+               ["ping", "-c", str(count), "-W", str(timeout_seconds), ip])
     try:
         result = subprocess.run(command, capture_output=True,
                                 timeout=max(8, count * timeout_seconds + 4), text=True)  # Fixed executable and argument array, no shell; execution is bounded.  # nosec B603
@@ -64,7 +64,7 @@ def load_targets(settings, db=None) -> list[dict]:
     if db is not None:
         with db.connect() as conn:
             rows = conn.execute(
-                "SELECT ip,name,asset_type,site,attributes_json FROM soc_assets "
+                "SELECT id,ip,name,asset_type,site,attributes_json FROM soc_assets "
                 "WHERE ip IS NOT NULL AND source='host-monitor'"
             ).fetchall()
             orphan_hosts = conn.execute(
@@ -83,6 +83,7 @@ def load_targets(settings, db=None) -> list[dict]:
                 continue
             probe = attributes.get("probe", {}) if isinstance(attributes.get("probe"), dict) else {}
             unique[row["ip"]] = {
+                "_asset_id": row["id"],
                 "ip": row["ip"], "name": row["name"], "kind": row["asset_type"], "site": row["site"],
                 "tags": attributes.get("tags", []), "probe": probe,
                 "mac_address": attributes.get("mac_address", ""),
@@ -90,6 +91,23 @@ def load_targets(settings, db=None) -> list[dict]:
                 "failures": int(probe.get("failures", 4)),
             }
     return list(unique.values())
+
+
+def current_target(conn, target):
+    """Discard a stale probe if asset metadata or configuration changed in flight."""
+    if "_asset_id" not in target:
+        return target
+    row = conn.execute("""SELECT name,asset_type,site,attributes_json FROM soc_assets
+                          WHERE id=? AND ip=? AND source='host-monitor'""",
+                       (target["_asset_id"], target["ip"])).fetchone()
+    if not row:
+        return None
+    attrs = json.loads(row["attributes_json"] or "{}")
+    if not attrs.get("monitor_enabled", True) or (attrs.get("probe") or {}) != target.get("probe", {}):
+        return None
+    return dict(target, name=row["name"], kind=row["asset_type"], site=row["site"],
+                tags=attrs.get("tags", []), physical_host_ip=attrs.get("physical_host_ip", ""),
+                mac_address=attrs.get("mac_address", ""))
 
 
 def tcp_connect(ip: str, port: int, timeout_seconds: float = 2.0) -> tuple[bool, str]:
@@ -291,6 +309,9 @@ def run():
         with db.transaction(immediate=True, retries=8) as conn:
             observations = {}
             for target, evidence in results:
+                target = current_target(conn, target)
+                if target is None:
+                    continue
                 online = bool(evidence["online"])
                 loss_rate, latency_ms, detail = evidence["loss_rate"], evidence["latency_ms"], evidence["detail"]
                 ip, name = target["ip"], target.get("name", "")

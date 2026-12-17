@@ -37,7 +37,7 @@ class VendorSecurityParser:
         if "cef:" in folded:
             header, values = parse_cef(line)
             src, dst = values.get("src"), values.get("dst")
-            category = values.get("cat") or values.get("act") or header[5]
+            category = values.get("cat") or header[5] or values.get("act")
             action, fmt = values.get("act", ""), "CEF"
         else:
             is_h3c_native = self.vendor.casefold() == "h3c" and ("srcipaddr(" in folded or "%%" in folded)
@@ -55,6 +55,15 @@ class VendorSecurityParser:
                 category = _value(line, ("attack_name", "attack-name", "event_name", "event", "signature",
                                          "signname", "threat", "category", "msg", "name"))
                 action, fmt = _value(line, ("action", "act", "result", "dispose")) or "", "VENDOR_KV"
+        from .mixed import audit_action
+        if fmt == "VENDOR_KV":
+            explicit = _value(line, ("attack_name", "attack-name", "signature", "signname", "threat"))
+            record_type = _value(line, ("log_type", "logtype", "log-type", "type"))
+            if explicit:
+                category = explicit
+            elif record_type and record_type.lower() in {"traffic", "flow", "session", "admin", "login", "logout", "policy", "access", "system"}:
+                category = record_type.lower()
+        audit_action(action, category, explicit=fmt == "VENDOR_KV" and bool(explicit))
         if not src:
             raise ParseError(f"{self.vendor} event has no source IP")
         category = (category or "SecurityEvent").strip()[:200]

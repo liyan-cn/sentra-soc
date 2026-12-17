@@ -13,32 +13,39 @@ CHINA_TIME = timezone(timedelta(hours=8))
 
 ASSET = "【资源名称】{{name}}\n【资源类型】{{asset_type}}\n【IP地址】{{ip}}\n{{asset_details}}"
 PROBES = "【探测结果】\n{{probe_results}}\n【判定条件】{{condition}}\n【剧本】{{playbook}}"
-EVENT = ("来源：{{source}}\n分类：{{category}}\n级别：{{severity}}\n判定：{{decision}}\n"
-         "源地址：{{src_ip}} → 目标：{{dst_ip}}\n原因：{{reason}}\n时间：{{occurred_at}}（北京时间）")
+EVENT = ("【事件级别】{{severity_label}}\n【策略判定】{{decision_label}}\n【事件时间】{{occurred_at}}（北京时间）\n\n"
+         "【日志来源】{{source}}\n【采集设备】{{device_id}}\n【事件分类】{{category}}\n"
+         "【源IP】{{src_ip}}\n【源IP归属地】{{location}}\n【目的IP】{{dst_ip}}\n【通知原因】{{reason}}")
 TEMPLATES = {
-    "security_event": ("安全事件", "Monitor 3.0 安全事件通知\n" + EVENT),
-    "security_alert": ("安全告警", "Monitor 3.0 安全告警通知\n" + EVENT),
-    "asset_offline": ("资产掉线", "Monitor 3.0 {{asset_type}}掉线告警\n" + ASSET +
-                      "\n【故障开始】{{offline_at}}\n【告警时间】{{alert_at}}\n" + PROBES),
-    "asset_online": ("资产首次上线", "Monitor 3.0 {{asset_type}}上线通知\n" + ASSET +
-                     "\n【上线时间】{{checked_at}}\n" + PROBES),
-    "asset_recovered": ("资产恢复", "Monitor 3.0 {{asset_type}}恢复通知\n" + ASSET +
-                        "\n【故障开始】{{offline_at}}\n【告警时间】{{alert_at}}\n【恢复时间】{{checked_at}}"
-                        "\n【持续时间】{{duration}}\n" + PROBES),
-    "offline_duration": ("持续离线提醒", "Monitor 3.0 持续离线提醒\n【资源名称】{{name}}\n【IP地址】{{ip}}"
-                         "\n【确认离线时间】{{offline_at}}\n【提醒条件】{{condition}}"
+    "security_event": ("安全事件", "Monitor 3.0｜安全事件通知\n\n" + EVENT),
+    "security_alert": ("安全告警", "Monitor 3.0｜安全告警通知\n\n" + EVENT),
+    "asset_offline": ("资产掉线", "Monitor 3.0｜{{asset_type}}离线告警\n\n" + ASSET +
+                      "\n【故障开始】{{offline_at}}\n【告警时间】{{alert_at}}（北京时间）\n\n" + PROBES),
+    "asset_online": ("资产首次上线", "Monitor 3.0｜{{asset_type}}上线通知\n\n" + ASSET +
+                     "\n【上线时间】{{checked_at}}（北京时间）\n\n" + PROBES),
+    "asset_recovered": ("资产恢复", "Monitor 3.0｜{{asset_type}}恢复通知\n\n" + ASSET +
+                        "\n【故障开始】{{offline_at}}\n【告警时间】{{alert_at}}\n【恢复时间】{{checked_at}}（北京时间）"
+                        "\n【持续时间】{{duration}}\n\n" + PROBES),
+    "offline_duration": ("持续离线提醒", "Monitor 3.0｜持续离线提醒\n\n【资源名称】{{name}}\n【IP地址】{{ip}}"
+                         "\n【确认离线时间】{{offline_at}}（北京时间）\n【提醒条件】{{condition}}"
                          "\n【备忘】{{note}}"),
-    "offline_daily": ("每日离线提醒", "Monitor 3.0 每日离线提醒\n【工作空间】{{workspace}}"
-                      "\n【检查时间】{{daily_time}}\n【仍离线】{{count}} 台\n{{assets}}"),
-    "vmware_recovery": ("VMware 自动恢复结果", "Monitor 3.0 VMware 自动恢复通知\n【资源名称】{{name}}"
-                        "\n【IP地址】{{ip}}\n【执行结果】{{result}}\n【剧本】{{playbook}}\n【时间】{{time}}"),
-    "firewall_action": ("防火墙处置结果", "Monitor 3.0 防火墙处置通知\n【执行结果】{{result}}"
-                        "\n【IP地址】{{ip}}\n【事件分类】{{category}}\n【时间】{{time}}"),
-    "backup_failure": ("备份或恢复演练失败", "Monitor 3.0 备份或恢复演练失败\n【失败阶段】{{phase}}"
-                       "\n【错误】{{error}}\n【时间】{{time}}\n【查看位置】安全数据"),
-    "channel_test": ("通知渠道测试", "Monitor 3.0 测试通知\n【通知渠道】{{channel}}"
-                     "\n【测试时间】{{time}}\n【结果】收到此消息即表示渠道可用。"),
+    "offline_daily": ("每日离线提醒", "Monitor 3.0｜每日离线提醒\n\n【工作空间】{{workspace}}"
+                      "\n【检查时间】{{daily_time}}（北京时间）\n【仍离线】{{count}} 台\n\n【离线资产清单】\n{{assets}}"),
+    "vmware_recovery": ("VMware 自动恢复结果", "Monitor 3.0｜VMware 恢复与配置通知\n\n【执行结果】{{result}}"
+                        "\n【执行时间】{{time}}（北京时间）\n\n【资源名称】{{name}}\n【IP地址】{{ip}}\n【剧本】{{playbook}}"),
+    "firewall_action": ("防火墙处置结果", "Monitor 3.0｜防火墙处置通知\n\n【执行结果】{{result}}"
+                        "\n【执行时间】{{time}}（北京时间）\n\n【处置IP】{{ip}}\n【事件分类】{{category}}"),
+    "backup_failure": ("备份或恢复演练失败", "Monitor 3.0｜备份或恢复演练告警\n\n【执行结果】失败"
+                       "\n【告警时间】{{time}}（北京时间）\n\n【失败阶段】{{phase}}\n【错误详情】{{error}}\n【查看位置】安全数据"),
+    "channel_test": ("通知渠道测试", "Monitor 3.0｜通知渠道测试\n\n【通知渠道】{{channel}}"
+                     "\n【测试时间】{{time}}（北京时间）\n【测试结果】收到此消息即表示渠道可用。"),
+    "vpn_duplicate": ("VPN 重复登录告警", "Monitor 3.0｜VPN 重复登录告警\n\n【登录账号】{{username}}"
+                      "\n【登录时间】{{time}}（北京时间）\n【告警原因】{{reason}}\n\n"
+                      "【原会话】\n{{old_session}}\n\n【新会话】\n{{new_session}}"),
 }
+SEVERITY_LABELS = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危", "info": "信息"}
+DECISION_LABELS = {"IGNORE": "忽略", "OBSERVE": "观察", "NOTIFY": "通知",
+                   "MANUAL_REVIEW": "待人工研判", "BLOCK": "封禁判定"}
 EXAMPLES = {
     "name": ("资源名称", "数据服务虚拟机"), "asset_type": ("资源类型", "虚拟机"),
     "ip": ("资源或处置 IP", "192.0.2.10"), "site": ("机房名称", "示例机房"),
@@ -64,10 +71,15 @@ EXAMPLES = {
     "result": ("处置结果", "已接受软重启命令"), "time": ("消息相关时间（北京时间）", "2026-12-04 08:39:12"),
     "phase": ("失败阶段", "校验备份数据库"), "error": ("错误摘要", "校验超时"),
     "channel": ("通知渠道名称", "企业微信机器人"),
+    "severity_label": ("事件级别（中文）", "高危"),
+    "decision_label": ("策略判定（中文）", "封禁判定"),
+    "username": ("VPN 登录账号", "vpn-user"),
+    "old_session": ("原 VPN 会话", "公网IP：203.0.113.20\n虚拟IP：192.0.2.10\n归属地：中国/四川"),
+    "new_session": ("新 VPN 会话", "公网IP：203.0.113.21\n虚拟IP：192.0.2.11\n归属地：中国/北京"),
 }
 EXTRA_FIELDS = {
-    "security_event": ("device_id", "received_at", "location"),
-    "security_alert": ("device_id", "received_at", "location"),
+    "security_event": ("received_at", "severity", "decision"),
+    "security_alert": ("received_at", "severity", "decision"),
     "offline_duration": ("hours",),
     **{kind: ("site", "physical_host_ip", "mac_address", "checked_at") for kind in
        ("asset_offline", "asset_online", "asset_recovered")},
@@ -101,10 +113,18 @@ def validate_template(kind, template):
 
 
 def render(kind, values, template=None):
+    values = dict(values)
+    if kind in {"security_event", "security_alert"}:
+        severity = str(values.get("severity") or "--")
+        decision = str(values.get("decision") or "--")
+        values["severity_label"] = SEVERITY_LABELS.get(severity.lower(), severity)
+        values["decision_label"] = DECISION_LABELS.get(decision.upper(), decision)
     text = PLACEHOLDER.sub(
         lambda match: str(values.get(match[1], "--")) if values.get(match[1]) is not None else "--",
         TEMPLATES[kind][1] if template is None else template,
     ).strip()
+    if template is None or template == TEMPLATES[kind][1]:
+        text = re.sub(r"\n{3,}", "\n\n", text)
     if not text and template is not None:
         return render(kind, values)
     encoded = text.encode("utf-8")
@@ -150,4 +170,6 @@ def preview(kind, template):
         values.update(condition="连续30分钟所有已配置探测均失败", probe_results="ICMP / Ping：失败\nTCP 443：失败")
     if kind == "offline_duration":
         values["condition"] = "持续离线至少 6 小时，本轮仍未恢复"
+    if kind == "firewall_action":
+        values["result"] = "封禁成功（已回读确认）"
     return render(kind, values, template)

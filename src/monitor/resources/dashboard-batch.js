@@ -15,7 +15,10 @@ function enhanceReviewRows() {
   document.querySelectorAll('#reviewRows tr').forEach(row => {
     if (row.querySelector('.review-select') || row.querySelector('.empty')) return;
     const action = row.querySelector('[data-review]');
-    if (!action) return;
+    if (!action) {
+      if (!row.querySelector('.select-cell')) row.insertCell(0).className='select-cell';
+      return;
+    }
     const id = action.dataset.review;
     const cell = document.createElement('td');
     cell.className = 'select-cell';
@@ -31,7 +34,7 @@ function enhanceReviewRows() {
     }
   });
   const emptyCell = document.querySelector('#reviewRows .empty');
-  if (emptyCell) emptyCell.colSpan = 9;
+  if (emptyCell) emptyCell.colSpan = document.querySelector("#reviewRows").closest("table").tHead.rows[0].cells.length;
   updateReviewSelection();
 }
 
@@ -74,7 +77,5 @@ document.addEventListener('click', event => {
 });
 new MutationObserver(enhanceReviewRows).observe(document.querySelector('#reviewRows'), {childList: true});
 
-document.querySelector('#blackPanel thead tr').innerHTML =
-  '<th>IP</th><th>方向</th><th>备注</th><th>状态</th><th>有效期</th><th>加入时间</th><th>命中</th><th>来源</th><th>操作</th>';
 document.querySelector('#whitePanel thead tr').innerHTML =
   '<th>IP / 网段</th><th>方向</th><th>备注</th><th>状态</th><th>有效期</th><th>加入时间</th><th>命中</th><th>来源</th><th>操作</th>';

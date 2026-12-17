@@ -52,6 +52,92 @@ def test_firewall_error_detection_avoids_description_false_positive():
 
 def test_verified_device_list_needs_authoritative_total():
     client = StubFirewall(["Total:1\nUnexpected format"])
-    with pytest.raises(ExternalServiceError, match="名单条数"):
+    with pytest.raises(ExternalServiceError, match="设备报告 1 条，Monitor 仅解析到 0 条"):
         client.verified_items("whitelist")
     assert StubFirewall(["Total: 0\n"]).verified_items("whitelist") == []
+
+
+def test_verified_device_list_reads_current_total_number_and_rejects_partial_pages():
+    header = "IP/port/protocol  Reason  Insert Time  Age Time  HitTimes  Description"
+    lines = [
+        f"192.0.2.{i} / any (src) / any Manual 2026-12-08 13:42:01 20 0 Monitor_manual"
+        for i in range(1, 59)
+    ]
+    output = "\r\n".join([
+        "HRP_M<FW_M>display firewall blacklist item",
+        "2026-12-08 14:56:23.738 +08:00",
+        " Current Total Number :         58",
+        "------", header, "------", *lines[:19], "  ---- More ----",
+    ])
+    client = StubFirewall([output])
+    with pytest.raises(ExternalServiceError, match="设备报告 58 条，Monitor 仅解析到 19 条"):
+        client.verified_items("blacklist")
+    client.outputs = [output + "\r\n" + "\r\n".join([*lines[19:], "------", "HRP_M<FW_M>"])]
+    assert len(client.verified_items("blacklist")) == 58
+    assert StubFirewall([" Current Total Number : 0\r\nHRP_M<FW_M>"]).verified_items("whitelist") == []
+
+
+def test_verified_device_list_without_total_checks_every_row_and_terminal_prompt():
+    header = "IP/port/protocol  Reason  Insert Time  Age Time  HitTimes  Description"
+    row = "192.0.2.10 / any (src) / any Manual 2026-12-08 13:42:01 20 0 Monitor_manual"
+    prompt = "\x1b[0m<USG> "
+    output = "\r\n".join([header, "------", row, prompt])
+    client = StubFirewall([output])
+    assert client.verified_items("blacklist")[0]["ip"] == "192.0.2.10"
+    client.outputs = [output.replace(row, "Info: No whitelist entries.")]
+    assert client.verified_items("whitelist") == []
+    client.outputs = [output.replace(row, row + "\r\n192.0.2.11 / any (src)")]
+    with pytest.raises(ExternalServiceError, match="无法完整解析"):
+        client.verified_items("blacklist")
+    client.outputs = [output.removesuffix(prompt)]
+    with pytest.raises(ExternalServiceError, match="结束提示"):
+        client.verified_items("blacklist")
+
+
+@pytest.mark.parametrize("prompt", ["HRP_M<USG>", "HRP_S[USG]"])
+def test_verified_device_list_reads_ha_prompt_and_split_ssh_packets(monkeypatch, prompt):
+    import paramiko
+    from collections import deque
+
+    header = b"IP/port/protocol  Reason  Insert Time  Age Time  HitTimes  Description\r\n"
+    row = b"192.0.2.10 / any (src) / any Manual 2026-12-08 13:42:01 20 0 "
+    packets = deque()
+    sent = []
+
+    class Channel:
+        def send(self, data):
+            sent.append(data)
+            if data == "display firewall blacklist item\n":
+                packets.extend([header, b"---- Mo", b"re ----"])
+            elif data == " ":
+                description = "测试".encode()
+                packets.extend([b"\r\n" + row + description[:2], description[2:] + b"\r\n",
+                                b"\x1b]0;USG\x07\x1b[0m" + prompt[:5].encode(),
+                                prompt[5:].encode() + b"\x00 \r\n"])
+
+        def recv_ready(self):
+            return bool(packets)
+
+        def recv(self, size):
+            return packets.popleft()
+
+    class SSH:
+        def set_missing_host_key_policy(self, policy):
+            pass
+
+        def connect(self, *args, **kwargs):
+            pass
+
+        def invoke_shell(self, *, width, height):
+            assert width > 80 and height > 24
+            return Channel()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(paramiko, "SSHClient", SSH)
+    firewall = HuaweiFirewallClient({"host": "192.0.2.1", "username": "test"}, "fixture")
+    items = firewall.verified_items("blacklist")
+    assert len(items) == 1
+    assert items[0]["description"] == "测试"
+    assert sent == ["display firewall blacklist item\n", " "]

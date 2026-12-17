@@ -11,7 +11,7 @@ def test_schema_initializes(tmp_path):
             "workspaces", "soc_assets", "vulnerabilities", "baseline_findings",
             "soc_alerts", "threat_models", "operation_reports", "report_templates", "ai_analyses"} <= tables
     with db.connect() as conn:
-        assert {row[0] for row in conn.execute("SELECT version FROM schema_migrations")} == set(range(1, 32))
+        assert {row[0] for row in conn.execute("SELECT version FROM schema_migrations")} == set(range(1, 36))
         assert conn.execute("SELECT COUNT(*) FROM managed_playbooks WHERE id LIKE 'preset-%'").fetchone()[0] == 30
 
 
@@ -29,7 +29,7 @@ def test_concurrent_service_startup_applies_migrations_once(tmp_path):
         versions = [row[0] for row in conn.execute(
             "SELECT version FROM schema_migrations ORDER BY version")]
         columns = {row[1] for row in conn.execute("PRAGMA table_info(action_outbox)")}
-        assert versions == list(range(1, 32))
+        assert versions == list(range(1, 36))
     assert "execution_mode" in columns
 
 

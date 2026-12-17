@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import ipaddress
 from pathlib import Path
 
@@ -77,12 +78,49 @@ class PlaybookLoader:
                 raise ConfigError(f"duplicate playbook id: {item['id']}")
             ids.add(str(item["id"]))
             trigger = item.get("trigger", "review_created")
+            actions = item.get("actions")
+            if trigger == "event_received" and isinstance(actions, list) and any(
+                    isinstance(a, dict) and a.get("type") == "BLOCK" for a in actions):
+                item["trigger"] = trigger = "event_block"
             action_type = PLAYBOOK_ACTIONS.get(trigger)
             if action_type is None:
                 raise ConfigError(f"unsupported trigger in playbook {item['id']}")
             match = item.get("match")
-            if not isinstance(match, dict) or (not match and trigger not in {"whitelist_alert_created", "asset_offline"}):
+            if not isinstance(match, dict) or (not match and trigger not in {"whitelist_alert_created", "internal_whitelist_alert", "asset_offline"}):
                 raise ConfigError(f"playbook {item['id']} requires a non-empty match")
+            if trigger == "event_block":
+                if not isinstance(item.get("enabled", False), bool):
+                    raise ConfigError("BLOCK 的 enabled 必须是布尔值")
+                if not isinstance(actions, list) or len(actions) != 1 or not isinstance(actions[0], dict):
+                    raise ConfigError("封禁剧本仅允许一个 BLOCK 动作")
+                act = actions[0]
+                desc = act.get("description", "SOC_playbook")
+                if not isinstance(desc,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,63}",desc):
+                    raise ConfigError("封禁设备备注 description 限 1–63 位英文字母、数字、下划线或连字符")
+                minutes = act.get("duration_minutes")
+                if (set(act) - {"type","reason","duration_minutes","description"} or type(minutes) is not int
+                        or not 1 <= minutes <= 525600 or not isinstance(act.get("reason"), str)
+                        or len(act["reason"]) > 160):
+                    raise ConfigError("BLOCK 须提供 1–525600 分钟的 duration_minutes 和 160 字以内的 reason")
+                seconds = match.get("window_seconds", 300)
+                if type(seconds) is not int or not 1 <= seconds <= 86400:
+                    raise ConfigError("window_seconds 须为 1–86400 的整数秒")
+                if (set(match) - {"count_gte","window_seconds","exclude_cities","source","category","severity","filters"}
+                        or type(match.get("count_gte")) is not int or match["count_gte"] < 1):
+                    raise ConfigError("封禁须设置正整数 count_gte，其他条件支持 exclude_cities、source、category、severity、filters")
+                for field in ("exclude_cities","source","category","severity"):
+                    if field not in match:
+                        continue
+                    parts = match[field]
+                    if field != "exclude_cities" and isinstance(parts, str):
+                        parts = [parts]
+                    if not isinstance(parts,list) or not parts or not all(isinstance(v,str) and v.strip() for v in parts):
+                        raise ConfigError(f"{field} 须为非空文本列表")
+            if trigger == "risk_feed":
+                scopes = match.get("source_scope")
+                if (set(match) != {"source_scope"} or not isinstance(scopes, list) or not scopes
+                        or any(scope not in ("internal", "whitelist") for scope in scopes)):
+                    raise ConfigError("实时风险 source_scope 仅支持 internal 和 whitelist")
             if "filters" in match:
                 if trigger not in LOG_TRIGGERS:
                     raise ConfigError("此触发类型不支持日志字段条件")
@@ -92,6 +130,11 @@ class PlaybookLoader:
                 item["notification_group"] not in ("source_ip_category", "device_decision")
             ):
                 raise ConfigError("通知合并方式须为 source_ip_category 或 device_decision，仅适用于日志通知")
+            if trigger == "block_decided" and (
+                set(match) != {"source"} or not isinstance(match["source"], str)
+                or not match["source"].strip()
+            ):
+                raise ConfigError("同步防火墙剧本须填写一个明确的日志来源 source")
             if trigger == "block_proposed" and (set(match) != {"location_city"} or
                     not isinstance(match["location_city"], (str, list)) or
                     not values(match, "location_city") or any(
@@ -116,7 +159,7 @@ class PlaybookLoader:
                 if set(values(match, "transition")) - {"initial", "recovered"}:
                     raise ConfigError("上线类型须为 initial 或 recovered")
                 if set(values(match, "result")) - RECOVERY_RESULTS.keys():
-                    raise ConfigError("恢复结果须为 RESET_OK、START_OK 或 FAILED")
+                    raise ConfigError("恢复结果须为 RESET_OK、HARD_RESET_OK、START_OK 或 FAILED")
                 try:
                     for network in values(match, "src_network"):
                         ipaddress.ip_network(network, strict=False)

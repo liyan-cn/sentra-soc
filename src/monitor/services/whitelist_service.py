@@ -35,3 +35,18 @@ def find_whitelist_match(conn, ip: str, now_iso: str):
         (str(address), sync_cutoff, SYNC_SETTING, default, ENFORCEMENT_SETTING, default),
     ).fetchone()
 
+
+
+def internal_whitelist_pair(conn, src, dst, now_iso):
+    """One non-public endpoint and the opposite endpoint on the effective whitelist."""
+    try:
+        left, right = ipaddress.ip_address(src), ipaddress.ip_address(dst)
+    except ValueError:
+        return None
+    if not right.is_global or right.is_multicast:
+        hit = find_whitelist_match(conn, str(left), now_iso)
+        if hit:
+            return hit
+    if not left.is_global or left.is_multicast:
+        return find_whitelist_match(conn, str(right), now_iso)
+    return None

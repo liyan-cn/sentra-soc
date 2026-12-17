@@ -49,10 +49,13 @@ class DPTechIpsParser:
             if exploit:
                 category = exploit.group(2).strip()
                 attributes["vulnerability_id"] = exploit.group(1)
-            elif attack.casefold() in NETWORK_ATTACKS:
+            elif attack.casefold() in NETWORK_ATTACKS or "log-type:attack-protect" in line:
                 category = attack
             else:
                 raise IgnoredLog("DPTech IPS attack type is not monitored")
+            if "log-type:attack-protect" in line:
+                attributes["format"] = "ATTACK_PROTECT"
+                attributes["attack_type"] = (field(line, "attack-type") or "")[:160]
             severity = "high"
         return SecurityEvent(
             source=self.source, device_id=device_id, event_type="attack", occurred_at=syslog_time(line),

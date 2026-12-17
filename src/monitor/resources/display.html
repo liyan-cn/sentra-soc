@@ -1,22 +1,27 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Monitor 3.0 · 实时安全态势大屏</title><link rel="stylesheet" href="/display.css?v=20260913-wall2"><link rel="stylesheet" href="/display-fix.css?v=aligned-layout"></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>云枢安全运营平台 · 实时安全态势大屏</title><link rel="stylesheet" href="/display.css?v=67"></head>
 <body>
-  <div class="screen-grid"></div><div class="scan-beam"></div>
-  <header class="wall-head"><div class="wall-brand"><span>M3</span><div><b>网络安全态势感知中心</b><small>MONITOR 3.0 · SECURITY OPERATIONS</small></div></div><div class="wall-title"><i></i><h1>实时安全态势感知</h1><i></i></div><div class="wall-tools"><span class="live-dot"></span><time id="wallClock">--</time><button id="fullScreen">全屏</button><a href="/">返回控制台</a></div></header>
-  <main class="wall-layout">
-    <section class="kpi-strip"><article><span>24H 安全事件</span><b id="kEvents">0</b><small>EVENTS</small></article><article><span>风险来源</span><b id="kSources">0</b><small>UNIQUE SOURCES</small></article><article><span>联动处置</span><b id="kBlocked">0</b><small>BLOCKED</small></article><article><span>待研判</span><b id="kReviews">0</b><small>REVIEWS</small></article><article><span>在线资产</span><b id="kAssets">0/0</b><small>ASSETS</small></article><article><span>VPN 近期活跃 / 已知公网</span><b id="kVpn">0/0</b><small>SESSIONS</small></article></section>
-    <section class="wall-left">
-      <article class="wall-panel source-panel"><header><h2>多源安全感知</h2><span>24H DATA INGESTION</span></header><div id="wallSources" class="wall-sources"></div></article>
-      <article class="wall-panel trend-panel"><header><h2>攻击趋势</h2><span>24H / 每小时</span></header><div id="wallTrend" class="wall-trend"></div></article>
-      <article class="wall-panel site-panel"><header><h2>机房出口状态</h2><span>ICMP PROBE</span></header><div id="wallSites" class="wall-sites"></div></article>
-    </section>
-    <section class="wall-center">
-      <article class="map-stage"><div class="radar radar-a"></div><div class="radar radar-b"></div><div class="center-core"><small>SECURITY</small><b>数智中心</b><span id="coreEvents">0 EVENTS</span></div><div id="wallMap" class="wall-map"></div><p class="map-caption">全球威胁汇聚 · 多源检测 · 智能研判 · 联动处置</p></article>
-      <article class="wall-panel category-panel"><header><h2>威胁类型分布</h2><span>TOP THREATS</span></header><div id="wallCategories" class="wall-categories"></div></article>
-    </section>
-    <section class="wall-right"><article class="wall-panel risk-wall"><header><h2>最近风险告警</h2><span>LATEST ALERTS</span></header><div id="wallRisks" class="wall-risks"></div></article></section>
+  <header><strong>云枢安全运营平台</strong><h1>实时安全态势感知</h1>
+    <nav><time id="wallClock"></time><button id="centerSettings" hidden>中心定位</button><button id="fullScreen">全屏</button><a href="/">控制台</a></nav></header>
+  <main>
+    <article id="geo"><h2>地理攻击感知<small id="geoSummary">近 24 小时 · 公网来源</small></h2><div id="regions"></div></article>
+    <article><h2>资产在线监控<small id="assetSummary">在线 / 总数</small></h2><div id="assets"></div></article>
+    <article id="history"><h2>攻击趋势<small id="peak">按小时统计</small></h2><div id="trend"></div></article>
   </main>
-  <footer><span>MONITOR 3.0 SECURITY FABRIC</span><b id="wallStatus">正在连接安全数据总线</b><span id="generatedAt">--</span></footer>
-  <div id="displayAuth" class="display-auth"><form id="displayAuthForm"><div class="auth-logo">M3</div><h2>安全态势展示认证</h2><p>输入只读或更高权限的访问令牌。令牌仅保存在当前浏览器标签页。</p><input id="displayToken" type="password" autocomplete="off" placeholder="API Token" required><button>进入展示大屏</button><a href="/">返回控制台</a></form></div>
-  <script src="/display.js?v=vpn-tunnel-activity" defer></script>
+  <dialog id="centerDialog" aria-labelledby="centerTitle">
+    <h2 id="centerTitle">SOC 中心定位<button id="centerClose">关闭</button></h2>
+    <p id="centerInfo"></p>
+    <p>由平台服务器访问 IPIP，按公网出口估算位置，每天更新。出口可能与机房位置不同。</p>
+    <button id="centerAuto">使用公网出口自动定位</button>
+    <form id="centerManual">
+      <p>如需固定机房位置，填写十进制度数并保存。手动模式将停止自动定位。</p>
+      <div><label>纬度（北正南负）<input id="centerLat" type="number" min="-90" max="90" step="any" required></label>
+      <label>经度（东正西负）<input id="centerLon" type="number" min="-180" max="180" step="any" required></label></div>
+      <button>保存手动坐标</button>
+    </form>
+    <p id="centerResult" role="status"></p>
+  </dialog>
+  <footer><span id="wallStatus">等待连接</span><span>北京时间 · 每 30 秒更新</span></footer>
+  <div id="displayAuth" class="display-auth"><form id="displayAuthForm"><div class="auth-logo">云枢</div><h2>安全态势展示认证</h2><p>输入只读或更高权限的访问令牌。令牌仅保存在当前浏览器标签页。</p><p id="loginStatus"></p><input id="displayToken" type="password" autocomplete="off" placeholder="API Token" required><button>进入展示大屏</button><a href="/">返回控制台</a></form></div>
+  <script src="/map-land.js?v=57" defer></script><script src="/display.js?v=69" defer></script>
 </body></html>
