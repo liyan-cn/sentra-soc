@@ -121,20 +121,19 @@ def _delete_events(db, cutoff: str, batch_size: int, max_batches: int = 20, *, s
         with _maintenance_write(db) as conn:
             if ids:
                 # Revalidate under the write lock in case a playbook or analyst just used an event.
-                marks = ",".join("?" for _ in ids)
-                safe = [r[0] for r in conn.execute(f"""
-                    SELECT id FROM security_events e WHERE id IN ({marks}) AND occurred_at<?
+                safe = [r[0] for r in conn.execute("""
+                    SELECT id FROM security_events e WHERE id IN (SELECT value FROM json_each(?)) AND occurred_at<?
                     AND NOT EXISTS(SELECT 1 FROM playbook_executions p WHERE p.event_id=e.id)
                     AND NOT EXISTS(SELECT 1 FROM review_cases r WHERE r.event_id=e.id)
                     AND NOT EXISTS(SELECT 1 FROM soc_alerts a WHERE a.event_id=e.id
                                    AND a.status NOT IN ('closed','suppressed'))
-                """, (*ids, cutoff))]
+                """, (json.dumps(ids), cutoff))]
                 protected += len(ids) - len(safe)
                 if safe:
-                    marks = ",".join("?" for _ in safe)
-                    conn.execute(f"DELETE FROM policy_decisions WHERE event_id IN ({marks})", safe)
-                    conn.execute(f"DELETE FROM soc_alerts WHERE event_id IN ({marks})", safe)
-                    deleted += conn.execute(f"DELETE FROM security_events WHERE id IN ({marks})", safe).rowcount
+                    batch = (json.dumps(safe),)
+                    conn.execute("DELETE FROM policy_decisions WHERE event_id IN (SELECT value FROM json_each(?))", batch)
+                    conn.execute("DELETE FROM soc_alerts WHERE event_id IN (SELECT value FROM json_each(?))", batch)
+                    deleted += conn.execute("DELETE FROM security_events WHERE id IN (SELECT value FROM json_each(?))", batch).rowcount
             cursor = ["", 0] if done else [stamp, seq]
             conn.execute("""INSERT INTO runtime_settings(name,value_json,updated_at) VALUES(?,?,?)
                 ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",

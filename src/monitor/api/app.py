@@ -639,7 +639,7 @@ def create_app(settings=None, db=None) -> Flask:
                WHERE d.event_id=e.id ORDER BY d.created_at DESC LIMIT 1) AS decision_source_location
             FROM security_events e""" + where_clause(clauses) + " ORDER BY e.occurred_at DESC",  # SQL structure uses fixed internal identifiers/clauses; values are bound separately.  # nosec B608
             tuple(params), source_locations=True,
-            count_sql="SELECT COUNT(*) FROM security_events e" + where_clause(clauses),
+            count_sql="SELECT COUNT(*) FROM security_events e" + where_clause(clauses),  # nosec B608 # Fixed event columns, filter values bound via params.
         )
 
     @app.get("/api/v1/events/<event_id>")
@@ -1642,7 +1642,7 @@ def create_app(settings=None, db=None) -> Flask:
                 """SELECT CASE WHEN kind IN ('physical','virtual','network','site','server')
                             THEN kind ELSE 'other' END AS category,
                           COUNT(*) AS total, COUNT(CASE WHEN status='online' THEN 1 END) AS online
-                   FROM hosts WHERE """ + MONITORED_HOST + " GROUP BY 1")]
+                   FROM hosts WHERE """ + MONITORED_HOST + " GROUP BY 1")]  # nosec B608 # MONITORED_HOST is a module-level SQL constant.
             # The display renders just these three panels. Keep the original full
             # response for clients which also consume services, reviews and VPN.
             if request.args.get("view") == "wall":

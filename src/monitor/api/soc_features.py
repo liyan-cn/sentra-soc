@@ -38,6 +38,7 @@ from monitor.services.vmware_recovery import (
 )
 
 
+MAX_DRAFT_PASSWORD_LENGTH = 1024
 WORKSPACE_ID = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
 SEVERITIES = {"low", "medium", "high", "critical"}
 
@@ -585,7 +586,7 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
             body = body_json()
             if not isinstance(body, dict):
                 return invalid("配置格式无效")
-            fields = {"username": 200, "password": 1024, "vmx": 1024, "ca_pem": 16384,
+            fields = {"username": 200, "password": MAX_DRAFT_PASSWORD_LENGTH, "vmx": 1024, "ca_pem": 16384,
                       "monitor_ip": 64}
             draft = {field: body.get(field, "") for field in fields}
             if any(not isinstance(value, str) or len(value) > fields[field]
@@ -1190,7 +1191,7 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
                WHERE d.event_id=a.event_id ORDER BY d.created_at DESC LIMIT 1) AS decision_source_location
             FROM soc_alerts a LEFT JOIN security_events e ON e.id=a.event_id
             """ + where_clause(clauses) + " ORDER BY a.occurred_at DESC", tuple(params), source_locations=True,  # SQL structure uses fixed internal identifiers/clauses; values are bound separately.  # nosec B608
-            count_sql="SELECT COUNT(*) FROM soc_alerts a" + where_clause(clauses),
+            count_sql="SELECT COUNT(*) FROM soc_alerts a" + where_clause(clauses),  # nosec B608 # Fixed alert columns, filter values bound via params.
         )
 
     @app.get("/api/v1/alerts/<item_id>/investigation")
@@ -1931,7 +1932,7 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
             name = name.strip()
             with db.transaction(immediate=True) as conn:
                 row = conn.execute("SELECT * FROM discovered_devices WHERE id=? AND status IN ('active','observing') AND "
-                                   + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY,
+                                   + CONFIGURED_DISCOVERY + " AND " + VISIBLE_DISCOVERY,  # nosec B608 # Static predicates; device ID is a parameter.
                                    (device_id.split(":", 1)[1],)).fetchone()
                 if not row:
                     return invalid("采集设备不存在", 404)
