@@ -9,7 +9,7 @@ from monitor.common.errors import ExternalServiceError
 
 
 def editable(item):
-    return (item["direction"] == "src" and item["protocol"].lower() == "any"
+    return (item["direction"] in ("src", "dst") and item["protocol"].lower() == "any"
             and item["reason"].lower() == "manual")
 
 
@@ -37,9 +37,22 @@ def destination(body, list_type):
     return address, minutes, description
 
 
-def apply_change(client, list_type, rows, method, body):
+def apply_change(client, list_type, rows, method, body, *, direction="src"):
+    # Automated source blocking never inherits a direction from its event payload.
+    if direction not in ("src", "dst"):
+        raise ValueError("名单方向无效")
+
     def same_ip(items, ip):
-        return [item for item in items if item["ip"] == ip and item["direction"] == "src"]
+        return [item for item in items if item["ip"] == ip and item["direction"] == direction]
+
+    def write(ip, **options):
+        result = client.write_list_item(list_type, ip, direction=direction, **options)
+        # Never report success if a rule for the same IP in the other direction changed.
+        def siblings(items):
+            return sorted(revision(row) for row in items if row["ip"] == ip and row["direction"] != direction)
+        if siblings(result) != siblings(rows):
+            raise ExternalServiceError("同一 IP 的反向规则发生变化，请核对两个方向的设备名单")
+        return result
 
     original = None
     if method != "POST":
@@ -49,7 +62,7 @@ def apply_change(client, list_type, rows, method, body):
             raise ValueError("名单已变化或该规则不可编辑，请刷新后核对")
         original = matches[0]
         if method == "DELETE":
-            result = client.write_list_item(list_type, old_ip, remove=True)
+            result = write(old_ip, remove=True)
             if same_ip(result, old_ip):
                 raise ExternalServiceError("设备回读仍存在该名单条目")
             return result
@@ -59,14 +72,14 @@ def apply_change(client, list_type, rows, method, body):
     if list_type == "blacklist" and (original is None or moved) and any(row["ip"] == ip for row in rows):
         raise ValueError("设备黑名单已有此 IP（源地址或目的地址），未重复下发")
     if (original is None or moved) and same_ip(rows, ip):
-        raise ValueError("设备目标名单已经包含该源地址，请刷新后核对")
+        raise ValueError("设备目标名单已包含该方向的地址，请刷新后核对")
     if list_type == "whitelist" and original:
         if not moved:
             return rows
         if original["description"] or not original["permanent"]:
             raise ValueError("该白名单包含设备专有的备注或有效期，请在设备上修改以保留原属性")
 
-    result = client.write_list_item(list_type, ip, minutes=minutes, description=description)
+    result = write(ip, minutes=minutes, description=description)
     matches = same_ip(result, ip)
     if len(matches) != 1 or not editable(matches[0]):
         raise ExternalServiceError("设备未回读到唯一的目标名单条目")
@@ -81,7 +94,7 @@ def apply_change(client, list_type, rows, method, body):
     if len(still_original) != 1 or revision(still_original[0]) != revision(original):
         raise ExternalServiceError("新地址已核实，原条目已变化，请刷新核对")
     try:
-        result = client.write_list_item(list_type, original["ip"], remove=True)
+        result = write(original["ip"], remove=True)
     except Exception as exc:
         raise ExternalServiceError("新地址已核实，旧地址删除结果未确认，请刷新核对") from exc
     if same_ip(result, original["ip"]) or len(same_ip(result, ip)) != 1:

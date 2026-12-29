@@ -371,7 +371,10 @@ $('#filterVmwareAssets').addEventListener('click', () => {
 });
 
 const preventionFilters=[{name:'q',label:'关键字',placeholder:'漏洞 / 基线 / 资产 IP'},{name:'ip',label:'资产 IP'},{name:'severity',label:'等级',type:'select',options:[['critical','critical'],['high','high'],['medium','medium'],['low','low']]},{name:'status',label:'状态'},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
-const socAlertFilters=[{name:'q',label:'关键字',placeholder:'告警 / IP / 数据源'},{name:'src_ip',label:'源 IP'},{name:'dst_ip',label:'目的 IP'},{name:'source',label:'数据源'},{name:'severity',label:'等级',type:'select',options:[['critical','critical'],['high','high'],['medium','medium'],['low','low']]},{name:'status',label:'状态'},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
+const investigationStatus = {open:'待处置', investigating:'研判中', closed:'已关闭', suppressed:'已抑制'};
+const socAlertFilters=[{name:'q',label:'关键字',placeholder:'告警 / IP / 数据源'},{name:'src_ip',label:'源 IP'},{name:'dst_ip',label:'目的 IP'},{name:'source',label:'数据源'},{name:'severity',label:'等级',type:'select',options:[['critical','critical'],['high','high'],['medium','medium'],['low','low']]},
+  {name:'status',label:'状态',type:'select',emptyLabel:'未关闭',options:[['all','全部'],...Object.entries(investigationStatus)]},
+  {name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
 async function loadWorkspace(){ensureListControls('workspaces','#workspaceRows',[{name:'q',label:'名称'},{name:'mode',label:'模式'},{name:'status',label:'状态'}]);const id=wsHeader()['X-Workspace-ID'];
  const [list,summary]=await Promise.allSettled([
    listApi('workspaces','/api/v1/workspaces'),
@@ -1119,7 +1122,6 @@ document.body.insertAdjacentHTML('beforeend', `
     <div class="dialog-actions"><button type="submit">保存备注</button></div>
   </form>
 </dialog>`);
-const investigationStatus = {open:'待处置', investigating:'研判中', closed:'已关闭', suppressed:'已抑制'};
 let investigationRequest = 0;
 function renderInvestigation({alert, event, decisions, history, related_alerts}) {
   const evidence = event
@@ -1197,7 +1199,14 @@ $('#alertInvestigationNote').addEventListener('submit', async event => {
   }
 });
 function updateAlertSelection(){const boxes=[...document.querySelectorAll('.alert-select')],selected=boxes.filter(x=>x.checked).length,all=$('#alertSelectAll');$('#alertSelectedCount').textContent=String(selected);all.checked=boxes.length>0&&selected===boxes.length;all.indeterminate=selected>0&&selected<boxes.length}
-async function loadAlerts(){ensureListControls('soc-alerts','#alertRows',socAlertFilters);const rows=await listApi('soc-alerts','/api/v1/alerts',{headers:wsHeader()});$('#alertRows').innerHTML=rows.map(x=>`<tr><td class="select-cell"><input class="alert-select" type="checkbox" value="${esc(x.id)}" aria-label="选择该告警"></td><td>${fmt(x.occurred_at)}</td><td>${esc(x.title)}</td><td>${esc(x.src_ip||'--')}</td><td>${esc(sourceLocationLabel(x.source_location))}</td><td>${esc(x.dst_ip||'--')}</td><td>${esc(x.source)}</td><td>${badge(x.severity)}</td><td class="mitre" title="MITRE ATT&CK 技术映射">${esc(x.mitre_technique||'待映射')}</td><td>${badge(x.status)}</td><td><div class="row-actions"><button class="secondary" data-alert-investigation="${esc(x.id)}">调查</button><button class="secondary" data-alert-status="investigating" data-alert-id="${esc(x.id)}">研判中</button><button data-alert-status="closed" data-alert-id="${esc(x.id)}">关闭</button><button class="danger" data-alert-status="suppressed" data-alert-id="${esc(x.id)}">抑制</button></div></td></tr>`).join('')||socEmpty(11);updateAlertSelection()}
+async function loadAlerts(){
+  ensureListControls('soc-alerts','#alertRows',socAlertFilters);
+  const rows=await listApi('soc-alerts','/api/v1/alerts',{headers:wsHeader()},{status:'not_closed'});
+  if (!rows.length && listInfo('soc-alerts').page > 1) {
+    listInfo('soc-alerts').page = 1;
+    return loadAlerts();
+  }
+  $('#alertRows').innerHTML=rows.map(x=>`<tr><td class="select-cell"><input class="alert-select" type="checkbox" value="${esc(x.id)}" aria-label="选择该告警"></td><td>${fmt(x.occurred_at)}</td><td>${esc(x.title)}</td><td>${esc(x.src_ip||'--')}</td><td>${esc(sourceLocationLabel(x.source_location))}</td><td>${esc(x.dst_ip||'--')}</td><td>${esc(x.source)}</td><td>${badge(x.severity)}</td><td class="mitre" title="MITRE ATT&CK 技术映射">${esc(x.mitre_technique||'待映射')}</td><td title="${esc(x.resolution||'')}">${badge(investigationStatus[x.status]||x.status)}</td><td><div class="row-actions"><button class="secondary" data-alert-investigation="${esc(x.id)}">调查</button><button class="secondary" data-alert-status="investigating" data-alert-id="${esc(x.id)}">研判中</button><button data-alert-status="closed" data-alert-id="${esc(x.id)}">关闭</button><button class="danger" data-alert-status="suppressed" data-alert-id="${esc(x.id)}">抑制</button></div></td></tr>`).join('')||socEmpty(11);updateAlertSelection()}
 async function loadThreats(){ensureListControls('threat-models','#threatRows',[{name:'q',label:'模型 / MITRE'},{name:'severity',label:'等级'},{name:'enabled',label:'状态',type:'select',options:[['1','已启用'],['0','已停用']]}]);const rows=await listApi('threat-models','/api/v1/threat-models',{headers:wsHeader()});$('#threatRows').innerHTML=rows.map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(x.mitre_tactic||'--')}</td><td class="mitre">${esc(x.mitre_technique||'--')}</td><td>${badge(x.severity)}</td><td>${badge(x.enabled?'enabled':'disabled')}</td><td><button class="secondary" data-threat-toggle="${esc(x.id)}" data-threat-enabled="${x.enabled?'false':'true'}">${x.enabled?'停用':'启用'}</button></td></tr>`).join('')||socEmpty(6)}
 let downloadableReports = [];
 function downloadReport(row) {

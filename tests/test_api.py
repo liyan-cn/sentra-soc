@@ -154,16 +154,17 @@ def test_device_list_web_crud_requires_opt_in_and_verifies_each_operation(tmp_pa
         def verified_items(self, list_type):
             return list(device[list_type].values())
 
-        def write_list_item(self, list_type, ip, *, remove=False, minutes=None, description=""):
+        def write_list_item(self, list_type, ip, *, direction="src", remove=False, minutes=None, description=""):
             written.append((list_type, ip, remove))
             rows = device[list_type]
+            key = (ip, direction)
             if remove:
-                del rows[ip]
+                del rows[key]
             else:
-                rows[ip] = {"ip": ip, "list_type": list_type, "reason": "Manual", "direction": "src",
+                rows[key] = {"ip": ip, "list_type": list_type, "reason": "Manual", "direction": direction,
                             "protocol": "any", "inserted_at": utc_now().isoformat(), "description": description,
                             "age_time": "Permanent" if minutes is None else str(minutes),
-                            "permanent": minutes is None}
+                            "permanent": minutes is None, "hit_count": 178457, "expires_at": None}
             return self.verified_items(list_type)
 
     monkeypatch.setattr("monitor.api.app.HuaweiFirewallClient", FixtureFirewall)
@@ -181,6 +182,12 @@ def test_device_list_web_crud_requires_opt_in_and_verifies_each_operation(tmp_pa
         assert client.post(path, headers=headers, json={**payload, "target_id": "wrong"}).status_code == 409
         created = client.post(path, headers=headers, json=payload)
         assert created.json["data"]["outcome"] == "verified"
+        assert created.json["data"]["published"] is True
+        endpoint = "/api/v1/" + list_type
+        main = client.get(endpoint, headers=headers).json["data"][0]
+        assert main["device_editable"] and main["hit_count"] == 178457
+        opposite = "whitelist" if list_type == "blacklist" else "blacklist"
+        assert client.post(base + "/" + opposite, headers=headers, json=payload).status_code == 409
         assert client.post(path, headers=headers, json=payload).status_code == 409
         row = client.get(path + "?target_id=default&refresh=1", headers=headers).json["data"]["rows"][0]
         update = {**payload, "ip": "192.0.2.11", "original_ip": row["ip"], "revision": row["revision"]}
@@ -190,6 +197,8 @@ def test_device_list_web_crud_requires_opt_in_and_verifies_each_operation(tmp_pa
         deleted = client.delete(path, headers=headers, json={**target, "reason": "cleanup",
                                 "original_ip": modified["ip"], "revision": modified["revision"]})
         assert deleted.json["data"]["rows"] == []
+        assert deleted.json["data"]["published"] is True
+        assert not client.get(endpoint, headers=headers).json["data"]
     assert len(written) == 8
     assert client.get("/api/v1/blacklist/sync-target", headers=headers).json["data"]["enforcement"]["mode"] == "disabled"
     with db.connect() as conn:
@@ -202,6 +211,51 @@ def test_device_list_web_crud_requires_opt_in_and_verifies_each_operation(tmp_pa
         assert "人工封禁 · 192.0.2.1" in notice["content"]
         assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE action='device_list_verified'").fetchone()[0] == 6
 
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO whitelist_entries(network,reason,created_at) VALUES(?,?,?)",
+                     ("192.0.2.0/24", "fixture", utc_now().isoformat()))
+    assert client.post(black, headers=headers, json=payload).status_code == 409
+    assert len(written) == 8
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM whitelist_entries WHERE network='192.0.2.0/24'")
+
+    # A matching local block follows a manual extension and a verified device removal.
+    assert client.post(black, headers=headers, json=payload).status_code == 200
+    stamp = utc_now().isoformat()
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO blacklist_entries(id,ip,desired_state,actual_state,first_seen_at,last_seen_at,
+            desired_expires_at,hit_count,category,source,location,actual_firewall_target)
+            VALUES('test',?,'blocked','blocked',?,?,?,1,'MANUAL','MANUAL','UNKNOWN','default')""",
+            (payload['ip'],stamp,stamp,stamp))
+    change = {**payload, "original_ip": payload["ip"], "minutes": 30}
+    change["revision"] = client.get(black+"?target_id=default", headers=headers).json["data"]["rows"][0]["revision"]
+    response = client.put(black, headers=headers, json=change)
+    assert response.json["data"]["published"]
+    change["revision"] = response.json["data"]["rows"][0]["revision"]
+    with db.connect() as conn:
+        assert conn.execute("SELECT desired_expires_at FROM blacklist_entries").fetchone()[0] > stamp
+    # The same IP may already be present in both directions on the device.
+    ip = payload["ip"]
+    both = device["blacklist"]
+    both[ip, "dst"] = dict(both[ip, "src"], direction="dst")
+    rows = client.get(black+"?target_id=default&refresh=1", headers=headers).json["data"]["rows"]
+    dst = next(r for r in rows if r["direction"] == "dst")
+    assert dst["editable"]
+    request_data = dict(change, direction="dst", revision=dst["revision"])
+    assert client.delete(black, headers=headers, json=dict(request_data,direction="bogus")).status_code == 400
+    assert client.delete(black, headers=headers, json=dict(request_data,direction="src")).status_code == 409
+    assert len(written) == 10
+    response = client.put(black, headers=headers, json=dict(request_data, minutes=90))
+    assert response.json["data"]["published"]
+    assert both[ip, "src"]["age_time"] == "30" and both[ip, "dst"]["age_time"] == "90"
+    request_data["revision"] = next(r["revision"] for r in response.json["data"]["rows"] if r["direction"] == "dst")
+    assert client.delete(black, headers=headers, json=request_data).json["data"]["published"]
+    assert list(both) == [(ip, "src")]
+    with db.connect() as conn:
+        assert conn.execute("SELECT actual_state FROM blacklist_entries").fetchone()[0] == "blocked"
+    assert client.delete(black, headers=headers, json=change).json["data"]["published"]
+    assert client.get("/api/v1/blacklist",headers=headers).json["data"][0]["status_label"] == "已解封"
+
     def unverified(*args, **kwargs):
         raise ExternalServiceError("fixture readback failed")
 
@@ -210,14 +264,14 @@ def test_device_list_web_crud_requires_opt_in_and_verifies_each_operation(tmp_pa
     assert response.status_code == 502
     assert response.json["error"]["code"] == "DEVICE_RESULT_UNKNOWN"
     with db.connect() as conn:
-        assert conn.execute("SELECT COUNT(*) FROM action_outbox").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM action_outbox").fetchone()[0] == 2
 
     monkeypatch.setattr(FixtureFirewall, "verified_items", unverified)
     response = client.post(black, headers=headers, json=payload)
     assert response.status_code == 502
     assert response.json["error"]["code"] == "DEVICE_PRECHECK_FAILED"
     assert "未写入" in response.json["error"]["message"]
-    assert len(written) == 8
+    assert len(written) == 13
 
 
 def test_web_automatic_enforcement_only_claims_new_tasks_and_can_be_disabled(tmp_path):
@@ -558,14 +612,15 @@ def test_dashboard_assets_are_packaged_and_csp_compatible(tmp_path):
     assert automation_css.status_code == automation_script.status_code == 200
     assert soc_css.status_code == soc_script.status_code == 200
     assert "云枢安全运营平台" in page.get_data(as_text=True)
-    assert '<script src="/dashboard.js?v=yunshu69" defer></script>' in page.get_data(as_text=True)
-    assert '<link rel="stylesheet" href="/dashboard.css?v=yunshu68">' in page.get_data(as_text=True)
-    assert client.get('/dashboard.js?v=yunshu69').status_code == 200
-    assert '<script src="/dashboard-batch.js?v=yunshu66" defer></script>' in page.get_data(as_text=True)
+    assert '<script src="/dashboard.js?v=direction1228" defer></script>' in page.get_data(as_text=True)
+    assert '<script src="/firewall-lists.js?v=direction1228" defer></script>' in page.get_data(as_text=True)
+    assert '<link rel="stylesheet" href="/dashboard.css?v=lists1227">' in page.get_data(as_text=True)
+    assert client.get('/dashboard.js?v=direction1228').status_code == 200
+    assert '<script src="/dashboard-batch.js?v=review1228" defer></script>' in page.get_data(as_text=True)
     assert '<script src="/automation.js?v=yunshu71" defer></script>' in page.get_data(as_text=True)
-    assert '<script src="/soc-features.js?v=yunshu72" defer></script>' in page.get_data(as_text=True)
+    assert '<script src="/soc-features.js?v=alert-status1229" defer></script>' in page.get_data(as_text=True)
     assert 'vmwareFallbackToggle' in soc_script.get_data(as_text=True)
-    assert '<link rel="stylesheet" href="/soc-features.css?v=yunshu62">' in page.get_data(as_text=True)
+    assert '<link rel="stylesheet" href="/soc-features.css?v=lists1228b">' in page.get_data(as_text=True)
     assert "reviewSelectAll" in page.get_data(as_text=True)
     assert "data-batch-review" in page.get_data(as_text=True)
     assert "<script>" not in page.get_data(as_text=True)
@@ -832,6 +887,43 @@ def test_existing_asset_persists_tcp_probe_and_updates_online_status(tmp_path, m
     assert attributes["probe"]["methods"] == ["tcp"]
     assert attributes["probe"]["ports"] == [64443]
     assert tuple(host) == ("online", 0)
+
+
+def test_alert_status_filter_includes_nonclosed_before_pagination(tmp_path):
+    db = Database(tmp_path / "alert-status.db")
+    db.initialize()
+    headers = {"Authorization": "Bearer test-secret", "X-Workspace-ID": "default"}
+    client = create_app(FakeSettings(), db).test_client()
+    with db.transaction() as conn:
+        for i, status in enumerate(("open", "investigating", "suppressed", "closed")):
+            stamp = f"2026-12-29T03:47:0{i}+00:00"
+            conn.execute("""INSERT INTO soc_alerts(id,workspace_id,title,source,src_ip,severity,status,
+                occurred_at,updated_at) VALUES(?, 'default', 'webattack', 'WAF', ?, 'high', ?, ?, ?)""",
+                (status, f"192.0.2.{i}", status, stamp, stamp))
+
+    def alerts(query):
+        result = client.get("/api/v1/alerts?" + query, headers=headers)
+        assert result.status_code == 200
+        return result.json
+
+    page = alerts("status=not_closed&q=192.0.2.&page_size=2")
+    assert page["meta"]["total"] == 3 and page["meta"]["has_more"]
+    assert [r["status"] for r in page["data"]] == ["suppressed", "investigating"]
+    assert [r["status"] for r in alerts("status=not_closed&page_size=2&page=2")["data"]] == ["open"]
+    assert alerts("status=not_closed&src_ip=192.0.2.3")["meta"]["total"] == 0
+    assert alerts("status=all")["meta"]["total"] == alerts("")["meta"]["total"] == 4
+    with db.transaction() as conn:
+        for status, stamp in (("open", "2026-12-28T16:00:00+00:00"),
+                              ("closed", "2026-12-28T15:59:59+00:00"),
+                              ("suppressed", "2026-12-29T16:00:00+00:00"),
+                              ("investigating", "2026-12-29T15:59:59.999999+00:00")):
+            conn.execute("UPDATE soc_alerts SET occurred_at=? WHERE status=?", (stamp, status))
+    day = "date_from=2026-12-29&date_to=2026-12-29"
+    assert [r["status"] for r in alerts(day + "&status=not_closed")["data"]] == ["investigating", "open"]
+    assert alerts(day + "&status=all")["meta"]["total"] == 2
+    assert client.get("/api/v1/alerts?date_from=2026-02-30", headers=headers).status_code == 400
+    for status in ("open", "investigating", "suppressed", "closed"):
+        assert [r["status"] for r in alerts("status=" + status)["data"]] == [status]
 
 
 def test_alerts_include_location_destination_and_support_batch_status(tmp_path):
@@ -1231,6 +1323,52 @@ def test_public_wall_geography():
         assert len(points) == 1 and points[0]["events"] == 3 and points[0]["sources"] == 2
         assert 112 < points[0]["lon"] < 115
 
+def test_history_cleanup_preserves_device_entries_and_tasks_and_rechecks_snapshot(tmp_path):
+    db = Database(tmp_path / "history.db")
+    db.initialize()
+    client = create_app(FakeSettings(), db).test_client()
+    headers = {"Authorization": "Bearer test-secret"}
+    path = "/api/v1/blacklist/history/"
+    assert client.get(path + "preview").status_code == 401
+    assert client.post(path + "cleanup", json={}).status_code == 401
+    ids = [client.post("/api/v1/blacklist", headers=headers,
+                       json={"ip": f"192.0.2.{i}", "reason": "test"}).json["data"]["id"] for i in range(1, 34)]
+    with db.transaction() as conn:
+        conn.execute("UPDATE blacklist_entries SET desired_state='unblocked',actual_state='unblocked'")
+        conn.execute("UPDATE action_outbox SET status='succeeded',attempts=1")
+        for entry, state in zip(ids[:3], ["pending", "running", "retry"]):
+            conn.execute("UPDATE action_outbox SET status=? WHERE aggregate_id=?", (state, entry))
+        conn.execute("UPDATE blacklist_entries SET actual_state='error' WHERE id=?", (ids[3],))
+        conn.execute("UPDATE blacklist_entries SET desired_state='pending_block' WHERE id=?", (ids[4],))
+        conn.execute("UPDATE blacklist_entries SET actual_state='blocked',desired_state='blocked' WHERE id=?", (ids[5],))
+        for direction, ip in [("src", "192.0.2.7"), ("dst", "192.0.2.8")]:
+            conn.execute("""INSERT INTO firewall_list_entries(id,list_type,direction,ip,synced_at)
+                         VALUES(?,'blacklist',?,?,?)""", (direction, direction, ip, utc_now().isoformat()))
+
+    def preview():
+        return client.get(path + "preview", headers=headers).json["data"]
+
+    first = preview()
+    assert first["count"] == 26
+    assert client.post(path + "cleanup", headers=headers, json={}).status_code == 409
+    with db.transaction() as conn:
+        conn.execute("UPDATE action_outbox SET status='pending' WHERE aggregate_id=?", (ids[-1],))
+        conn.execute("UPDATE action_outbox SET status='succeeded' WHERE aggregate_id=?", (ids[0],))
+        jobs = conn.execute("SELECT * FROM action_outbox ORDER BY id").fetchall()
+    assert client.post(path + "cleanup", headers=headers, json=first).status_code == 409
+    second = preview()
+    assert second["count"] == 26 and second["snapshot"] != first["snapshot"]
+    result = client.post(path + "cleanup", headers=headers, json=second)
+    assert result.json["data"] == {"deleted": 26, "cancelled_actions": 0}
+    assert preview()["count"] == 0
+    assert client.post(path + "cleanup", headers=headers, json=second).status_code == 409
+    with db.connect() as conn:
+        assert {row[0] for row in conn.execute("SELECT id FROM blacklist_entries")} == set(ids[1:7] + [ids[-1]])
+        assert conn.execute("SELECT * FROM action_outbox ORDER BY id").fetchall() == jobs
+        assert conn.execute("SELECT COUNT(*) FROM firewall_list_entries").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE action='delete_local'").fetchone()[0] == 26
+
+
 def test_expired_blacklist_cleanup(tmp_path):
     db = Database(tmp_path / "expired.db")
     db.initialize()
@@ -1309,8 +1447,9 @@ def test_manual_huawei_checks_existing_and_verifies_result():
     with pytest.raises(ExternalServiceError):
         provider.apply(body)
     provider.client.write_list_item.return_value = [row]
-    provider.apply(body)
-    provider.client.write_list_item.assert_called_with("blacklist", body["ip"], minutes=1440, description="Desk-01")
+    provider.apply({**body, "direction": "dst"})
+    provider.client.write_list_item.assert_called_with("blacklist", body["ip"], direction="src",
+                                                       minutes=1440, description="Desk-01")
 
 
 def test_block_web_save_replay(tmp_path):
@@ -1395,3 +1534,74 @@ def test_storage_integrity_error_is_not_an_authentication_error(tmp_path):
     assert response.status_code == 503
     assert response.json['error']['code'] == 'DATABASE_INTEGRITY'
     assert 'private-detail' not in response.get_data(as_text=True)
+
+def test_refresh_lists_is_read_only_atomic_and_reconciles_only_verified_release(tmp_path, monkeypatch):
+    from monitor.infrastructure.firewall import HuaweiFirewallClient
+
+    class Settings(FakeSettings):
+        firewall_password = "fixture"
+
+        def section(self, name):
+            if name == "firewall":
+                return {"host": "192.0.2.1", "mode": "disabled"}
+            return super().section(name)
+
+    db = Database(tmp_path / "refresh.db")
+    db.initialize()
+    client = create_app(Settings(), db).test_client()
+    headers = {"Authorization": "Bearer test-secret"}
+    endpoint = "/api/v1/firewall-lists/refresh"
+    calls = []
+    row = "192.0.2.14 / any (dst) / any Manual 2026-08-04 22:34:23 Permanent 0"
+    outputs = {"blacklist": "Total: 1\n" + row, "whitelist": "Total: 1\n"}
+
+    def read(self, commands):
+        assert commands in (["display firewall blacklist item"], ["display firewall whitelist item"])
+        calls.extend(commands)
+        return [outputs[commands[0].split()[2]]]
+
+    monkeypatch.setattr(HuaweiFirewallClient, "_commands", read)
+    assert client.post(endpoint).status_code == 401
+    assert client.post(endpoint, headers=headers, base_url="http://monitor.test").status_code == 403
+    assert not calls
+    resp = client.post("/api/v1/blacklist", json={"ip": "192.0.2.14", "reason": "test"}, headers=headers)
+    entry = resp.json["data"]["id"]
+    error = "firewall did not confirm unblocked IP"
+    with db.transaction() as conn:
+        conn.execute("""UPDATE blacklist_entries SET actual_state='error',desired_state='pending_unblock',
+            actual_firewall_target='default',last_error=? WHERE id=?""", (error, entry))
+        conn.execute("""UPDATE action_outbox SET action_type='UNBLOCK',status='dead',attempts=1,
+            last_error=? WHERE aggregate_id=?""", (error, entry))
+        conn.execute("""INSERT INTO firewall_list_entries(id,list_type,direction,ip,synced_at)
+            VALUES('old','blacklist','src','192.0.2.55',?)""", (utc_now().isoformat(),))
+
+    assert client.post(endpoint, headers=headers).status_code == 502
+    with db.connect() as conn:
+        assert conn.execute("SELECT id FROM firewall_list_entries").fetchall()[0][0] == "old"
+    assert client.get("/api/v1/blacklist?status=解封异常", headers=headers).json["data"][0]["id"] == entry
+    outputs["whitelist"] = "Total: 1\n" + row.replace("192.0.2.14", "192.0.2.15").replace("dst", "src")
+    outputs["blacklist"] = "Total: 2\n" + row + "\n" + row.replace("dst", "src")
+    assert client.post(endpoint, headers=headers).json["data"]["reconciled"] == 0
+    outputs["blacklist"] = "Total: 1\n" + row
+    result = client.post(endpoint, headers=headers).json["data"]
+    assert result["blacklist"] == result["whitelist"] == result["reconciled"] == 1
+    assert len(calls) == 6
+    assert client.post(endpoint, headers=headers).json["data"]["reconciled"] == 0
+    assert client.get("/api/v1/whitelist?source=防火墙同步", headers=headers).json["data"][0]["network"] == "192.0.2.15"
+    history = client.get("/api/v1/blacklist?status=已解封", headers=headers).json["data"][0]
+    assert history["can_delete_local"] and history["id"] == entry
+    job = client.get("/api/v1/actions?status=dead", headers=headers).json["data"][0]
+    assert job["release_obsolete"]
+    assert client.post("/api/v1/actions/" + job["id"] + "/retry", headers=headers, json={"reason":"test"}).status_code == 409
+    url = "/api/v1/blacklist/" + entry + "/local"
+    body = {"reason": "test", "history": True}
+    with db.transaction() as conn:
+        conn.execute("UPDATE action_outbox SET status='running' WHERE aggregate_id=?", (entry,))
+    assert client.delete(url, headers=headers, json=body).status_code == 409
+    with db.transaction() as conn:
+        conn.execute("UPDATE action_outbox SET status='dead' WHERE aggregate_id=?", (entry,))
+    assert client.delete(url, headers=headers, json=body).status_code == 200
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM firewall_list_entries").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM audit_logs WHERE action='reconcile_release'").fetchone()[0] == 1
+        assert conn.execute("SELECT status FROM action_outbox WHERE aggregate_id=?", (entry,)).fetchone()[0] == "dead"

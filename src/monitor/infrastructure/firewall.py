@@ -38,21 +38,18 @@ class HuaweiFirewallClient:
         description = re.sub(r"[^A-Za-z0-9_-]", "_", description)[:63]
         command = f"firewall blacklist item source-ip {ip} timeout {minutes} description {description}"
         outputs = self._commands(["sys", command, "display firewall blacklist item"])
-        if not self._contains_ip(outputs[-1], ip):
+        if not self._contains_source(outputs[-1], ip):
             raise ExternalServiceError("firewall did not confirm blocked IP")
 
     def unblock(self, ip: str) -> None:
         ip = str(ipaddress.ip_address(ip))
         outputs = self._commands(["sys", f"undo firewall blacklist item source-ip {ip}",
                                   "display firewall blacklist item"])
-        if self._contains_ip(outputs[-1], ip):
+        if self._contains_source(outputs[-1], ip):
             raise ExternalServiceError("firewall did not confirm unblocked IP")
 
     def list_items(self, list_type: str) -> list[dict]:
-        if list_type not in {"blacklist", "whitelist"}:
-            raise ValueError("list_type must be blacklist or whitelist")
-        output = self._commands([f"display firewall {list_type} item"])[0]
-        return self.parse_list_output(output, list_type)
+        return self.verified_items(list_type)
 
     def verified_items(self, list_type: str) -> list[dict]:
         if list_type not in {"blacklist", "whitelist"}:
@@ -82,11 +79,14 @@ class HuaweiFirewallClient:
             return []
         raise ExternalServiceError("名单没有总数，且含无法完整解析的表项，未确认回读完整")
 
-    def write_list_item(self, list_type: str, ip: str, *, remove=False, minutes=None, description=""):
+    def write_list_item(self, list_type: str, ip: str, *, direction="src", remove=False, minutes=None, description=""):
         if list_type not in {"blacklist", "whitelist"}:
             raise ValueError("unsupported firewall list")
         address = str(ipaddress.IPv4Address(ip))
-        command = f"firewall {list_type} item source-ip {address}"
+        if direction not in ("src", "dst"):
+            raise ValueError("invalid firewall list direction")
+        keyword = "source-ip" if direction == "src" else "destination-ip"
+        command = f"firewall {list_type} item {keyword} {address}"
         if remove:
             command = f"undo {command}"
         elif list_type == "blacklist":
@@ -126,16 +126,9 @@ class HuaweiFirewallClient:
             })
         return items
 
-    @staticmethod
-    def _contains_ip(output: str, expected: str) -> bool:
-        candidates = re.findall(r"(?<![0-9A-Fa-f:.])(?:[0-9A-Fa-f:.]+)(?![0-9A-Fa-f:.])", output)
-        for candidate in candidates:
-            try:
-                if str(ipaddress.ip_address(candidate)) == expected:
-                    return True
-            except ValueError:
-                continue
-        return False
+    def _contains_source(self, output: str, expected: str) -> bool:
+        rows = self._verified_list_output(output, "blacklist")
+        return any(row["ip"] == expected and row["direction"] == "src" for row in rows)
 
     @staticmethod
     def _failed(output: str) -> bool:

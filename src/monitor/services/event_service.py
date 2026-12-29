@@ -11,6 +11,7 @@ from monitor.domain.policy_engine import EvaluationContext, PolicyEngine
 from monitor.domain.playbook_engine import PlaybookContext, PlaybookEngine
 from monitor.repositories.event_repository import EventRepository
 from monitor.services.notification_templates import payload as notification_payload, readable_time
+from monitor.services.review_controls import review_gate
 from monitor.services.whitelist_service import find_whitelist_match, internal_whitelist_pair
 
 
@@ -151,9 +152,12 @@ class EventService:
                               action_payload,
                               f"block:{row['id']}:{row['version']}", 100)
             elif decision.decision == DecisionType.MANUAL_REVIEW:
-                review_id = str(uuid.uuid4())
                 dedup = f"{event.src_ip}:{event.source}:{event.category}"
-                automation = None if review_guard else self.playbook_engine.match_event(event, PlaybookContext(
+                skip, escalation = review_gate(conn, dedup, event.severity, count, now)
+                if skip:
+                    return decision
+                review_id = str(uuid.uuid4())
+                automation = None if review_guard or escalation else self.playbook_engine.match_event(event, PlaybookContext(
                     decision.decision.value, count, location,
                     tuple((threat or {}).get("tags", [])), int((threat or {}).get("confidence", 0)),
                     decision.rule_id,
@@ -168,9 +172,11 @@ class EventService:
                     ON CONFLICT(dedup_key) WHERE status IN ('open','claimed') DO UPDATE SET
                       event_id=CASE WHEN EXISTS(SELECT 1 FROM security_events WHERE id=review_cases.event_id)
                                     THEN review_cases.event_id ELSE excluded.event_id END,
-                      count=excluded.count,updated_at=excluded.updated_at,reason=excluded.reason""",
+                      count=excluded.count,updated_at=excluded.updated_at,
+                      reason=CASE WHEN review_cases.reason LIKE '观察升级 · %' THEN review_cases.reason
+                                  ELSE excluded.reason END""",
                     (review_id, dedup, event.id, event.src_ip, event.category, event.source, review_status,
-                     count, decision.reason, resolution, now.isoformat(), now.isoformat(), closed_at),
+                     count, escalation or decision.reason, resolution, now.isoformat(), now.isoformat(), closed_at),
                 )
                 if review_guard:
                     case = conn.execute("""SELECT id FROM review_cases WHERE dedup_key=?

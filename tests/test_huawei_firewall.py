@@ -14,24 +14,58 @@ class StubFirewall(HuaweiFirewallClient):
         return self.outputs
 
 
+SOURCE = "Current Total Number : 1\n8.8.8.8 / any (src) / any Manual 2026-08-04 22:34:23 Permanent 0"
+DESTINATION = SOURCE.replace("(src)", "(dst)")
+
+
+@pytest.mark.parametrize("kind", ["blacklist", "whitelist"])
+def test_manual_direction_uses_exact_device_keyword(kind):
+    client = StubFirewall([DESTINATION])
+    assert client.write_list_item(kind, "8.8.8.8", direction="dst")[0]["direction"] == "dst"
+    assert client.commands[1] == f"firewall {kind} item destination-ip 8.8.8.8"
+    client.outputs = [SOURCE]
+    client.write_list_item(kind, "8.8.8.8", direction="dst", remove=True)
+    assert client.commands[1] == f"undo firewall {kind} item destination-ip 8.8.8.8"
+    client.write_list_item(kind, "8.8.8.8")
+    assert client.commands[1] == f"firewall {kind} item source-ip 8.8.8.8"
+    with pytest.raises(ValueError):
+        client.write_list_item(kind, "8.8.8.8", direction="all")
+
+
 def test_block_does_not_treat_command_echo_as_confirmation():
-    client = StubFirewall(["> sys", "> firewall blacklist item source-ip 8.8.8.8", "> display\nNo entries"])
+    client = StubFirewall(["> sys", "> firewall blacklist item source-ip 8.8.8.8", "> display\nTotal: 0"])
     with pytest.raises(ExternalServiceError, match="did not confirm"):
         client.block("8.8.8.8", 10, "scanner")
 
 
 def test_block_uses_only_query_output_and_sanitizes_description():
-    client = StubFirewall(["> sys", "> command accepted", "8.8.8.8 active"])
+    client = StubFirewall(["> sys", "> command accepted", SOURCE])
     client.block("8.8.8.8", 10, "scan; quit\nreboot")
     assert client.commands[1].endswith("description scan__quit_reboot")
 
 
 def test_unblock_requires_query_to_confirm_address_is_absent():
-    still_present = StubFirewall(["> sys", "> undo accepted", "8.8.8.8 active"])
+    still_present = StubFirewall(["> sys", "> undo accepted", SOURCE])
     with pytest.raises(ExternalServiceError, match="did not confirm unblocked"):
         still_present.unblock("8.8.8.8")
-    removed = StubFirewall(["> sys", "> undo accepted", "No entries"])
+    removed = StubFirewall(["> sys", "> undo accepted", "Total: 0"])
     removed.unblock("8.8.8.8")
+
+
+@pytest.mark.parametrize("snapshot", [DESTINATION, SOURCE.replace("8.8.8.8", "1.1.1.1") + " note 8.8.8.8"])
+def test_verify_source_rule_ignores_destination_and_description(snapshot):
+    client = StubFirewall(["sys", "ok", snapshot])
+    client.unblock("8.8.8.8")
+    with pytest.raises(ExternalServiceError, match="did not confirm blocked"):
+        client.block("8.8.8.8", 10, "test")
+
+
+@pytest.mark.parametrize("snapshot", ["", "No entries", "Total: 3\n", DESTINATION.replace(": 1", ": 2")])
+def test_unblock_and_sync_reject_incomplete_reads(snapshot):
+    with pytest.raises(ExternalServiceError):
+        StubFirewall(["sys", "ok", snapshot]).unblock("8.8.8.8")
+    with pytest.raises(ExternalServiceError):
+        StubFirewall([snapshot]).list_items("whitelist")
 
 
 def test_firewall_rejects_invalid_ip_and_duration_before_transport():

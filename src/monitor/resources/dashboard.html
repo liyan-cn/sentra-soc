@@ -4,10 +4,10 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="云枢安全运营平台 · 数智中心">
   <title>云枢安全运营平台 · 数智中心</title>
-  <link rel="stylesheet" href="/dashboard.css?v=yunshu68">
-  <link rel="stylesheet" href="/dashboard-batch.css">
+  <link rel="stylesheet" href="/dashboard.css?v=lists1227">
+  <link rel="stylesheet" href="/dashboard-batch.css?v=review1228">
   <link rel="stylesheet" href="/automation.css?v=access71">
-  <link rel="stylesheet" href="/soc-features.css?v=yunshu62">
+  <link rel="stylesheet" href="/soc-features.css?v=lists1228b">
 </head>
 <body>
   <header class="topbar">
@@ -33,12 +33,13 @@
       <div class="page-head"><div><p class="eyebrow">CYBER SECURITY SITUATIONAL AWARENESS</p><h1 id="pageTitle">数智中心</h1><p id="pageDescription">统一感知、关联研判与闭环处置</p></div><button id="refreshButton">刷新态势</button></div>
       <div id="notice" class="notice hidden" role="status"></div>
       <section id="overview" class="view active">
+        <div id="overviewWarning" class="notice error hidden" role="status"></div>
         <div id="brainMetrics" class="metric-grid"></div>
         <div class="command-grid">
           <article class="panel source-panel"><div class="panel-head"><h2>感知节点</h2><span>24H 数据汇聚</span></div><div id="sourceList" class="source-list"></div></article>
           <article class="brain-stage">
             <div class="scan-line"></div><div class="brain-ring ring-a"></div><div class="brain-ring ring-b"></div><div class="brain-ring ring-c"></div>
-            <div class="brain-core"><span>SECURITY</span><strong>数智中心</strong><small id="brainCount">0 EVENTS</small></div>
+            <div class="brain-core"><span>SECURITY</span><strong>数智中心</strong><small id="brainCount">— EVENTS</small></div>
             <span class="node n1">WAF</span><span class="node n2">IPS</span><span class="node n3">FIREWALL</span><span class="node n4">VPN</span>
             <div class="brain-caption"><b>统一事件总线</b><span>标准化 · 关联分析 · 策略决策 · 编排处置</span></div>
           </article>
@@ -56,18 +57,40 @@
         </div>
       </section>
       <section id="events" class="view"><div class="soc-note">事件中心是证据数据层，保留过滤、解析和标准化后的单条安全事件；告警管理是从事件中检测出的可处置告警；研判中心只收纳需要人工确认的聚合案例。目的 IP 优先来自原始日志，源地区缺失时再由源 IP 归属地补全。</div><article class="panel"><div class="panel-head"><h2>标准化安全事件</h2><span>最新 100 条</span></div><div class="table-wrap"><table><thead><tr><th>时间</th><th>来源 IP</th><th>源地区</th><th>目的 IP</th><th>数据源</th><th>威胁类型</th><th>等级</th><th>设备</th></tr></thead><tbody id="eventRows"></tbody></table></div></article></section>
-      <section id="reviews" class="view"><div class="soc-note">研判中心只收纳策略引擎升级为“需人工确认”的聚合案例，用于认领、批准、拒绝及后续联动；它不是全量告警列表。</div><div class="review-toolbar"><div><button class="secondary" data-batch-review="claim">批量认领</button><button data-batch-review="approve">批量批准</button><button class="danger" data-batch-review="reject">批量拒绝</button></div><span>已选择 <b id="reviewSelectedCount">0</b> 项</span></div><article class="panel"><div class="panel-head"><h2>人工研判队列</h2><span>首次关联事件 · 北京时间 · 所有操作写入审计</span></div><div class="table-wrap"><table><thead><tr><th class="select-cell"><input id="reviewSelectAll" type="checkbox" aria-label="全选研判事件"></th><th title="首次关联事件发生时间（北京时间）">事件时间</th><th>来源 IP</th><th>源地区</th><th>目的 IP</th><th>类型</th><th>命中</th><th>原因</th><th>状态</th><th>操作</th></tr></thead><tbody id="reviewRows"></tbody></table></div></article></section>
-      <section id="lists" class="view"><div class="list-toolbar"><div class="list-tabs"><button class="list-tab active" data-list-tab="black">黑名单</button><button class="list-tab secondary" data-list-tab="white">白名单</button></div><div><button id="addBlacklist">新增黑名单</button><button id="exportBlacklistConfig" class="secondary">获取黑名单同步配置</button><button id="addWhitelist" class="secondary">新增白名单</button></div></div><div id="blackPanel" class="list-panel"><article class="panel"><div class="panel-head"><h2>黑名单联动处置</h2><span id="expiredFeedback" role="status">仅清理本地未下发记录，操作写入审计日志</span><button type="button" id="clearExpiredBlack" class="danger">一键删除已过期</button></div><div class="table-wrap"><table><thead><tr><th>IP</th><th>IP 归属地</th><th>方向</th><th>备注</th><th>状态</th><th>有效期</th><th>加入时间</th><th>命中</th><th>来源</th><th>操作</th></tr></thead><tbody id="blacklistRows"></tbody></table></div></article></div><div id="whitePanel" class="list-panel hidden"><article class="panel"><div class="panel-head"><h2>白名单网络</h2><span>支持单 IP 与 CIDR 网段</span></div><div class="table-wrap"><table><thead><tr><th>IP / 网段</th><th>方向</th><th>原因</th><th>状态</th><th>到期时间</th><th>加入时间</th><th>命中</th><th>来源</th><th>操作</th></tr></thead><tbody id="whitelistRows"></tbody></table></div></article></div></section>
+      <section id="reviews" class="view"><div class="soc-note">点击「研判」选择处置方式。暂时忽略和持续观察只影响相同来源 IP、数据源及事件类型的重复研判，自动封禁剧本照常运行。</div><div class="review-toolbar"><div><button class="secondary" data-batch-review="claim">批量认领</button><button data-batch-review="approve">批量批准封禁</button><button class="danger" data-batch-review="reject">批量本次拒绝</button></div><span>已选择 <b id="reviewSelectedCount">0</b> 项</span></div><article class="panel"><div class="panel-head"><h2>人工研判队列</h2><span>首次关联事件 · 北京时间 · 所有操作写入审计</span></div><div class="table-wrap"><table><thead><tr><th class="select-cell"><input id="reviewSelectAll" type="checkbox" aria-label="全选研判事件"></th><th title="首次关联事件发生时间（北京时间）">事件时间</th><th>来源 IP</th><th>源地区</th><th>目的 IP</th><th>类型</th><th>命中</th><th>原因</th><th>状态</th><th>操作</th></tr></thead><tbody id="reviewRows"></tbody></table></div></article></section>
+      <section id="lists" class="view"><div class="list-toolbar"><div class="list-tabs"><button class="list-tab active" data-list-tab="black">黑名单</button><button class="list-tab secondary" data-list-tab="white">白名单</button></div><div><button id="addBlacklist">新增黑名单</button><button id="exportBlacklistConfig" class="secondary">获取黑名单同步配置</button><button id="addWhitelist" class="secondary">新增白名单</button></div></div><div id="listSyncFeedback" role="status" aria-live="polite"></div><div id="blackPanel" class="list-panel"><article class="panel"><div class="panel-head"><h2>黑名单联动处置</h2><span id="expiredFeedback" role="status">仅清理本地记录，操作写入审计日志</span><div class="list-actions"><button type="button" id="clearExpiredBlack" class="danger">一键删除已过期</button><button type="button" id="clearHistoryBlack" class="danger">一键删除历史</button></div></div><div class="table-wrap"><table><thead><tr><th>IP</th><th>IP 归属地</th><th>方向</th><th>备注</th><th>状态</th><th>有效期</th><th>加入时间</th><th>命中</th><th>来源</th><th>操作</th></tr></thead><tbody id="blacklistRows"></tbody></table></div></article></div><div id="whitePanel" class="list-panel hidden"><article class="panel"><div class="panel-head"><h2>白名单网络</h2><span>支持单 IP 与 CIDR 网段</span></div><div class="table-wrap"><table><thead><tr><th>IP / 网段</th><th>方向</th><th>原因</th><th>状态</th><th>到期时间</th><th>加入时间</th><th>命中</th><th>来源</th><th>操作</th></tr></thead><tbody id="whitelistRows"></tbody></table></div></article></div></section>
       <section id="operations" class="view"><div id="opsSummary" aria-live="polite"></div><div class="two-column"><article class="panel"><div class="panel-head"><h2>服务与采集节点</h2><span>Worker 心跳</span></div><div class="table-wrap"><table><thead><tr><th>服务</th><th>状态</th><th>实例</th><th>最后心跳</th></tr></thead><tbody id="serviceRows"></tbody></table></div></article><article class="panel"><div class="panel-head"><h2>异常任务</h2><span>北京时间 · 人工确认后重试</span></div><div class="table-wrap task-table-wrap"><table><thead><tr><th>更新时间</th><th>类型 / IP</th><th>错误</th><th>尝试</th><th>操作</th></tr></thead><tbody id="deadRows"></tbody></table></div></article></div></section>
     </main>
   </div>
   <dialog id="authDialog"><form method="dialog"><h2>设置访问令牌</h2><p>令牌仅保存在当前浏览器标签页，关闭后自动清除。</p><label for="tokenInput">API Token</label><input id="tokenInput" type="password" autocomplete="off"><div class="dialog-actions"><button value="cancel" class="secondary">取消</button><button id="saveToken" value="default">保存</button></div></form></dialog>
   <dialog id="blackDialog"><form id="blackForm"><h2>新增黑名单</h2><p id="blackWriteStatus" aria-live="polite">正在读取设备下发状态。</p><p id="blackError" role="alert" style="color:#ffad97;margin:0;overflow-wrap:anywhere"></p><label for="blackIp">来源 IPv4（源地址封禁）</label><input id="blackIp" required placeholder="例如 203.0.113.8"><label for="blackMinutes">封禁时长（分钟）</label><input id="blackMinutes" type="number" min="1" max="525600" value="1440" required><label for="blackDescription">备注（同步至设备）</label><input id="blackDescription" maxlength="63" required pattern="[A-Za-z0-9_\-]{1,63}" value="Monitor_manual" title="仅限 1–63 位字母、数字、下划线或连字符"><small>限 1–63 位英文字母、数字、下划线或连字符。中文说明请填在处置原因中。</small><label for="blackReason">处置原因（审计）</label><input id="blackReason" required maxlength="300" placeholder="必须填写，操作将进入审计日志"><div class="dialog-actions"><button type="button" class="secondary" data-close-dialog="blackDialog">取消</button><button type="submit">保存黑名单</button></div></form></dialog>
   <dialog id="whiteDialog"><form id="whiteForm"><h2>新增白名单</h2><label for="whiteNetwork">IP 或 CIDR 网段</label><input id="whiteNetwork" required placeholder="例如 10.0.0.0/8"><label for="whiteExpires">到期时间（可选）</label><input id="whiteExpires" type="datetime-local"><label for="whiteReason">加入原因</label><input id="whiteReason" required maxlength="300" placeholder="例如：内部网络、机房固定出口"><div class="dialog-actions"><button type="button" class="secondary" data-close-dialog="whiteDialog">取消</button><button type="submit">加入白名单</button></div></form></dialog>
-  <script src="/dashboard.js?v=yunshu69" defer></script>
-  <script src="/firewall-lists.js?v=firewall-list-layout" defer></script>
-  <script src="/dashboard-batch.js?v=yunshu66" defer></script>
+  <dialog id="reviewDialog" class="soc-dialog" aria-labelledby="reviewTitle">
+    <form id="reviewForm">
+      <div class="dialog-head"><h2 id="reviewTitle">人工研判</h2><button type="button" data-dismiss-review aria-label="关闭">×</button></div>
+      <div class="soc-note" id="reviewContext"></div>
+      <fieldset id="reviewChoices">
+        <legend>处置方式</legend>
+        <label><input type="radio" name="choice" value="approve" required>批准封禁</label>
+        <label><input type="radio" name="choice" value="reject">本次拒绝</label>
+        <label><input type="radio" name="choice" value="ignore">暂时忽略</label>
+        <label><input type="radio" name="choice" value="watch">持续观察</label>
+        <label><input type="radio" name="choice" value="whitelist">加入白名单</label>
+      </fieldset>
+      <p id="reviewHint" aria-live="polite"></p>
+      <div class="soc-form-grid">
+        <label id="ignoreOptions" class="wide">忽略时长<select name="hours"><option value="1">1 小时</option><option value="24">24 小时</option><option value="168">7 天</option></select></label>
+        <label id="watchOptions" class="wide">重新提醒的命中次数<input name="watchCount" type="number" required max="2147483647" step="1"></label>
+        <label class="wide">研判原因<input name="reason" required maxlength="300" placeholder="填写判断依据，将写入审计日志"></label>
+      </div>
+      <p id="reviewError" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="secondary" data-dismiss-review>取消</button><button id="reviewSubmit" type="submit" disabled>确认处理</button></div>
+    </form>
+  </dialog>
+  <script src="/dashboard.js?v=direction1228" defer></script>
+  <script src="/firewall-lists.js?v=direction1228" defer></script>
+  <script src="/dashboard-batch.js?v=review1228" defer></script>
   <script src="/automation.js?v=yunshu71" defer></script>
-  <script src="/soc-features.js?v=yunshu72" defer></script>
+  <script src="/soc-features.js?v=alert-status1229" defer></script>
   <script src="/notification-templates.js" defer></script>
 </body></html>

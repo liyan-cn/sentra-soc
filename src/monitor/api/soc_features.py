@@ -122,9 +122,22 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
             clauses.append("(" + " OR ".join(f"{column} LIKE ?" for column in columns) + ")")
             params.extend([f"%{value}%"] * len(columns))
 
-    def add_time_filters(clauses: list[str], params: list, column: str):
+    def add_time_filters(clauses: list[str], params: list, column: str, *, beijing_dates=False):
         start = query_text("date_from") or query_text("start")
         end = query_text("date_to") or query_text("end")
+        if beijing_dates:
+            # The dashboard displays Beijing time. Keep the indexed UTC timestamp unmodified.
+            for value, operator, shift in ((start, ">=", 0), (end, "<", 1)):
+                if not value:
+                    continue
+                if len(value) == 10:
+                    midnight = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone(timedelta(hours=8)))
+                    value = (midnight + timedelta(days=shift)).astimezone(timezone.utc).isoformat()
+                elif shift:
+                    operator = "<="
+                clauses.append(f"{column}{operator}?")
+                params.append(value)
+            return
         if start:
             clauses.append(f"{column}>=?")
             params.append(start)
@@ -1153,13 +1166,20 @@ def register_soc_features(app, db, settings, require_role, ok, paged_query, audi
     @require_role("viewer")
     def alerts_list():
         clauses, params = ["a.workspace_id=?"], [workspace_id()]
-        add_time_filters(clauses, params, "a.occurred_at")
+        try:
+            add_time_filters(clauses, params, "a.occurred_at", beijing_dates=True)
+        except (ValueError, OverflowError):
+            return invalid("请输入有效的告警日期")
         add_like_filter(clauses, params, "a.src_ip", "src_ip")
         add_like_filter(clauses, params, "a.dst_ip", "dst_ip")
         add_like_filter(clauses, params, "a.source", "source")
         add_like_filter(clauses, params, "a.title", "title")
         add_exact_filter(clauses, params, "a.severity", "severity")
-        add_exact_filter(clauses, params, "a.status", "status")
+        status = query_text("status")
+        if status == "not_closed":
+            clauses.append("a.status <> 'closed'")
+        elif status and status != "all":
+            add_exact_filter(clauses, params, "a.status", "status")
         add_like_filter(clauses, params, "a.mitre_technique", "mitre")
         add_text_search(clauses, params, ("a.title", "a.source", "a.src_ip", "a.dst_ip", "a.mitre_tactic", "a.mitre_technique"))
         return paged_query(

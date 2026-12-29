@@ -226,3 +226,7 @@ nav{background:linear-gradient(180deg,rgba(5,15,24,.98),rgba(4,11,18,.96));box-s
 #sourceDrafts .soc-toolbar{flex-wrap:wrap;overflow-wrap:anywhere}
 @media(max-width:1120px){.ops-sources>div{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:640px){.ops-sources>div{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+#listSyncFeedback:not(:empty){margin:0 0 12px;color:var(--cyan);font-size:14px;overflow-wrap:anywhere}
+#listSyncFeedback.warn:not(:empty){color:#ffbc60}
+#lists .list-direction{white-space:nowrap}

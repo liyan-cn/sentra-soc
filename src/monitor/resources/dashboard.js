@@ -39,7 +39,7 @@ async function apiPayload(path,options={}){
     }
     const payload=await response.json().catch(error=>{if(controller.signal.aborted)throw error;return {}});
     if(!response.ok){
-      const message=response.status>=500&&!['DATABASE_BUSY','DATABASE_INTEGRITY'].includes(payload.error?.code)
+      const message=response.status>=500&&!['DATABASE_BUSY','DATABASE_INTEGRITY','DEVICE_READ_FAILED','DEVICE_PRECHECK_FAILED','DEVICE_RESULT_UNKNOWN'].includes(payload.error?.code)
         ? '服务暂不可用（HTTP '+response.status+'）'+(payload.meta?.request_id?' · 请求编号 '+payload.meta.request_id:'')
         : payload.error?.message;
       const e=new Error(message||`${response.status} request failed`);e.status=response.status;throw e}
@@ -57,7 +57,7 @@ function sourceLocationLabel(value){
     default: return value || '归属地未知';
   }
 }
-function badge(v){const value=String(v||'--');const ok=['ok','ready','running','online','blocked','succeeded'].includes(value);const bad=['dead','error','offline','degraded'].includes(value);return `<span class="badge ${ok?'ok':bad?'bad':''}">${esc(value)}</span>`}
+function badge(v){const value=String(v||'--');const ok=['ok','ready','running','online','blocked','succeeded','已解封','已启用'].includes(value);const bad=['dead','error','offline','degraded','解封异常','封禁异常'].includes(value);return `<span class="badge ${ok?'ok':bad?'bad':''}">${esc(value)}</span>`}
 const empty=(cols,msg='暂无数据')=>`<tr><td colspan="${cols}" class="empty">${msg}</td></tr>`;
 function show(message,error=false){const n=$('#notice');n.textContent=message;n.classList.toggle('error',error);n.classList.remove('hidden');setTimeout(()=>n.classList.add('hidden'),5000)}
 const listState={};
@@ -94,31 +94,67 @@ document.addEventListener('click',event=>{
   const page=event.target.closest('[data-list-page]');
   if(page){const info=listInfo(page.dataset.listPage);info.page=Math.max(1,info.page+Number(page.dataset.dir));refresh().catch(error=>show(error.message,true))}
   const reset=event.target.closest('[data-list-reset]');
-  if(reset){const key=reset.dataset.listReset,form=document.querySelector(`[data-list-controls="${key}"]`);if(form)form.reset();listState[key]={page:1,pageSize:listInfo(key).pageSize,filters:{}};refresh().catch(error=>show(error.message,true))}
+  if(reset){
+    const key=reset.dataset.listReset;
+    document.querySelector(`[data-list-controls="${key}"]`)?.reset();
+    listState[key]={page:1,pageSize:listInfo(key).pageSize,filters:{}};
+    if(key==='blacklist'||key==='whitelist') resetFirewallLists(reset);
+    else refresh().catch(error=>show(error.message,true));
+  }
 });
 document.addEventListener('change',event=>{
   const size=event.target.closest('[data-list-size]');
   if(size){const info=listInfo(size.dataset.listSize);info.page=1;info.pageSize=Number(size.value);refresh().catch(error=>show(error.message,true))}
 });
 const eventFilters=[{name:'q',label:'关键字',placeholder:'IP / 来源 / 类型 / 设备'},{name:'src_ip',label:'源 IP'},{name:'dst_ip',label:'目的 IP'},{name:'source',label:'数据源'},{name:'category',label:'威胁类型'},{name:'severity',label:'等级',type:'select',options:[['low','low'],['medium','medium'],['high','high'],['critical','critical']]},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
-const reviewFilters=[{name:'q',label:'关键字',placeholder:'IP / 类型 / 原因'},{name:'src_ip',label:'攻击源 IP'},{name:'dst_ip',label:'攻击目标'},{name:'category',label:'类型'},{name:'status',label:'状态',type:'select',emptyLabel:'待处理（含已认领）',options:[['open','待认领'],['claimed','已认领'],['missing','原事件缺失（历史待处理）'],['handled','已处理'],['approved','已批准'],['rejected','已拒绝'],['closed','已关闭'],['all','全部记录']]},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
+const reviewFilters=[{name:'q',label:'关键字',placeholder:'IP / 类型 / 原因'},{name:'src_ip',label:'攻击源 IP'},{name:'dst_ip',label:'攻击目标'},{name:'category',label:'类型'},{name:'status',label:'状态',type:'select',emptyLabel:'待处理（含已认领）',options:[['open','待认领'],['claimed','已认领'],['missing','原事件缺失（历史待处理）'],['handled','已处理'],['approved','已批准'],['rejected','本次拒绝'],['escalated','观察升级待处理'],['ignored','暂时忽略中'],['watching','持续观察中'],['whitelisted','已加白名单'],['closed','已关闭'],['all','全部记录']]},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
 const listFilters=[{name:'q',label:'关键字',placeholder:'IP / 备注 / 来源'},{name:'ip',label:'IP / 网段'},{name:'direction',label:'方向',type:'select',options:[['src','源地址'],['dst','目的地址']]},{name:'source',label:'来源'},{name:'status',label:'状态'}];
 const serviceFilters=[{name:'q',label:'服务名'},{name:'status',label:'状态'}];
 const actionFilters=[{name:'q',label:'关键字',placeholder:'类型 / 错误 / 目标'},{name:'status',label:'状态',type:'select',emptyLabel:'失败待核对',options:[['dead','失败待核对'],['pending','排队中'],['retry','等待重试'],['running','执行中'],['cancelled','已取消'],['succeeded','执行完成']]},{name:'action_type',label:'动作类型'},{name:'date_from',label:'开始日期',type:'date'},{name:'date_to',label:'结束日期',type:'date'}];
-let overviewChartTotals = {};
+const overviewSections = [
+  {key:'summary', label:'实时风险、服务与资产', render:renderOverviewSummary},
+  {key:'charts', label:'事件统计、节点与图表', render:renderOverviewCharts},
+];
+function clearOverview(){
+  state.overviewController?.abort();
+  for (const section of overviewSections) {
+    section.totals = null;
+    section.updated = null;
+  }
+  for (const id of ['riskFeed','serviceCards','hostMonitor','hostSummary','vpnMonitor','vpnSummary',
+                    'sourceList','categoryList','trend','geoMap']) $('#'+id).replaceChildren();
+  $('#overviewWarning').classList.add('hidden');
+  renderOverviewMetrics({});
+}
 async function loadOverview(){
-  if(state.overviewController)state.overviewController.abort();
-  const controller=new AbortController();state.overviewController=controller;
-  const summary = await api('/api/v1/soc/brain?part=summary',{signal:controller.signal});
-  renderOverviewSummary(summary);
-  api('/api/v1/soc/brain?part=charts',{signal:controller.signal}).then(charts => {
-    if (controller.signal.aborted) return;
-    overviewChartTotals = charts.totals;
-    renderOverviewCharts(charts);
-    renderOverviewMetrics({...summary.totals,...overviewChartTotals});
-  }).catch(error => {
-    if (!controller.signal.aborted && state.view === 'overview') show('部分图表加载失败，请刷新态势重试。', true);
-  });
+  state.overviewController?.abort();
+  const controller = new AbortController();
+  state.overviewController = controller;
+  const current = () => !controller.signal.aborted && state.view === 'overview';
+  const warning = $('#overviewWarning');
+  const updateMetrics = () => renderOverviewMetrics(Object.assign({}, ...overviewSections.map(s=>s.totals)));
+  updateMetrics();
+  const results = await Promise.allSettled(overviewSections.map(async section => {
+    const data = await api('/api/v1/soc/brain?part='+section.key,{signal:controller.signal});
+    if (!current()) return;
+    section.render(data);
+    section.totals = data.totals;
+    section.updated = fmt(new Date().toISOString());
+    updateMetrics();
+  }));
+  if (!current()) return;
+  const failures = results.flatMap((result,i) => result.status === 'rejected'
+    ? [{...overviewSections[i], error:result.reason}] : []);
+  const denied = failures.find(s => [401,403].includes(s.error?.status));
+  if (denied) {
+    clearOverview();
+    throw denied.error;
+  }
+  warning.classList.toggle('hidden', !failures.length);
+  if (!failures.length) return;
+  warning.textContent = failures.map(s => s.label + (s.updated ? '保留上次数据（'+s.updated+'）' : '暂不可用'))
+    .join('。')+'。'+failures[0].error.message+'。将自动重试，也可点击「刷新态势」。';
+  return failures.length === overviewSections.length ? '数据加载失败' : '部分数据未更新';
 }
 function renderOverviewMetrics(totals) {
   $('#brainMetrics').innerHTML=Object.entries(metricLabels).map(([key,[label,sub]])=>`<div class="metric"><div class="metric-label">${label}</div><div class="metric-value">${esc(totals[key]??"—")}</div><div class="metric-sub">${sub}</div></div>`).join('');
@@ -134,7 +170,6 @@ function renderOverviewCharts(brain) {
   renderGeo(brain.geography);
 }
 function renderOverviewSummary(brain) {
-  renderOverviewMetrics({...brain.totals,...overviewChartTotals});
   $('#riskFeed').innerHTML=brain.risks.length?brain.risks.map(x=>`<div class="risk-item ${x.severity==='critical'||x.severity==='high'?'high':''}"><div class="risk-top"><span class="risk-ip">${esc(x.src_ip)}</span><span class="risk-action">${esc(x.decision)}</span></div><p>${esc(x.source)} · ${esc(x.category)} · ${fmt(x.occurred_at)}</p></div>`).join(''):'<div class="empty">暂无实时风险</div>';
   $('#serviceCards').innerHTML=brain.services.map(x=>`<div class="service-card ${esc(x.health_state||'')}"><i class="service-dot ${x.health_state==='fresh'?'ok':['delayed','degraded'].includes(x.health_state)?'warn':''}"></i><span>${esc(shortService(x.service))}</span><small>${x.health_state==='delayed'?`在线 · 等待下个周期（${x.max_age_seconds}s）`:x.health_state==='degraded'?'在线 · 短暂拥塞':x.health_state==='stale'?`心跳超时（阈值 ${x.max_age_seconds}s）`:'实时在线'} · ${x.age_seconds}s</small></div>`).join('')||'<div class="empty">暂无服务心跳</div>';
   renderHosts(brain.hosts);
@@ -181,32 +216,124 @@ function renderVpn(rows) {
   }).join('');
 }
 async function loadEvents(){ensureListControls('events','#eventRows',eventFilters);const rows=await listApi('events','/api/v1/events');$('#eventRows').innerHTML=rows.length?rows.map(x=>`<tr><td>${fmt(x.occurred_at)}</td><td>${esc(x.src_ip)}</td><td>${esc(sourceLocationLabel(x.source_location))}</td><td>${esc(x.dst_ip||'--')}</td><td>${esc(x.source)}</td><td>${esc(x.category)}</td><td>${badge(x.severity)}</td><td>${esc(x.device_id)}</td></tr>`).join(''):empty(8)}
-async function loadReviews(){ensureListControls('reviews','#reviewRows',reviewFilters);const rows=await listApi('reviews','/api/v1/reviews',{},{status:'pending'});if(!rows.length&&listInfo('reviews').page>1){listInfo('reviews').page--;return loadReviews()}$('#reviewRows').innerHTML=rows.length?rows.map(x=>`<tr><td>${x.evidence_missing?'原事件缺失':fmt(x.event_time)}</td><td>${esc(x.attack_source_ip||x.ip)}</td><td>${esc(x.location||'未知')}</td><td>${esc(x.target_ip||'--')}</td><td>${esc(x.category)}</td><td>${esc(x.count)}</td><td>${esc(x.reason==='location unknown or warning threshold reached'?'归属地未知或达到预警阈值':x.reason||'--')}</td><td>${badge(({open:'待认领',claimed:'已认领',approved:'已批准',rejected:'已拒绝',closed:'已关闭',auto_closed:'自动关闭'})[x.status]||x.status)}</td><td>${x.evidence_missing?'仅供追溯':!x.closed_at&&['open','claimed'].includes(x.status)?`<div class="row-actions"><button data-review="${esc(x.id)}" data-op="approve">批准</button><button class="danger" data-review="${esc(x.id)}" data-op="reject">拒绝</button></div>`:'已处理'}</td></tr>`).join(''):empty(10)}
+let reviewRowsById = new Map();
+function reviewActions(row){
+  if (row.control_active) return `<button class="secondary" data-resume-review="${esc(row.id)}">${row.status==='ignored'?'取消忽略':'结束观察'}</button>`;
+  if (row.evidence_missing) return '仅供追溯';
+  if (row.closed_at || !['open','claimed'].includes(row.status)) return '已处理';
+  return `<div class="row-actions"><button data-review="${esc(row.id)}" data-op="decide">研判</button></div>`;
+}
+function reviewReason(row){
+  if (row.control_active && row.status==='ignored') return '忽略至 '+fmt(row.ignore_until);
+  if (row.control_active && row.status==='watching') return `满 ${row.watch_count} 次或等级升高时提醒`;
+  if (row.closed_at && row.resolution) return row.resolution;
+  return row.reason==='location unknown or warning threshold reached'?'归属地未知或达到预警阈值':row.reason||'--';
+}
+async function loadReviews(){
+  ensureListControls('reviews','#reviewRows',reviewFilters);
+  const rows=await listApi('reviews','/api/v1/reviews',{},{status:'pending'});
+  if(!rows.length&&listInfo('reviews').page>1){listInfo('reviews').page--;return loadReviews()}
+  reviewRowsById = new Map(rows.map(row=>[row.id,row]));
+  const labels={open:'待认领',claimed:'已认领',approved:'已批准',rejected:'本次拒绝',closed:'已关闭',auto_closed:'自动关闭',whitelisted:'已加白名单'};
+  $('#reviewRows').innerHTML=rows.length?rows.map(x=>{
+    const status=x.status==='open'&&x.reason?.startsWith('观察升级 · ')?'观察升级':x.status==='ignored'?(x.control_active?'忽略中':'忽略结束'):
+      x.status==='watching'?(x.control_active?'观察中':'观察结束'):labels[x.status]||x.status;
+    return `<tr><td>${x.evidence_missing?'原事件缺失':fmt(x.event_time)}</td>
+      <td>${esc(x.attack_source_ip||x.ip)}</td><td>${esc(x.location||'未知')}</td><td>${esc(x.target_ip||'--')}</td>
+      <td>${esc(x.category)}</td><td>${esc(x.count)}</td>
+      <td class="${x.reason?.startsWith('观察升级')?'review-escalated':''}">${esc(reviewReason(x))}</td>
+      <td>${badge(status)}</td><td>${reviewActions(x)}</td></tr>`;
+  }).join(''):empty(10);
+}
+let syncingLists = false;
+async function resetFirewallLists(button) {
+  if (syncingLists || !requireToken()) return;
+  syncingLists = true;
+  const buttons = document.querySelectorAll('[data-list-reset="blacklist"],[data-list-reset="whitelist"]');
+  const feedback = $('#listSyncFeedback');
+  buttons.forEach(item => item.disabled = true);
+  button.textContent = '同步中…';
+  feedback.textContent = '正在从防火墙读取黑白名单…';
+  feedback.classList.remove('warn');
+  try {
+    let result, failure;
+    try {
+      result = await api('/api/v1/firewall-lists/refresh', {method:'POST',body:'{}',timeoutMs:35000});
+    } catch (error) {
+      failure = error.message;
+    }
+    try {
+      // Reapply the cleared filters even when only the previous snapshot is available.
+      await loadLists();
+    } catch (error) {
+      feedback.classList.add('warn');
+      feedback.textContent = (failure || '设备同步成功') + ' · 列表加载失败，请刷新页面';
+      return;
+    }
+    if (failure) {
+      feedback.classList.add('warn');
+      feedback.textContent = '同步未确认 · ' + failure + ' · 当前显示本地数据';
+      return;
+    }
+    feedback.textContent = `设备回读 ${fmt(result.checked_at)} · 黑名单 ${result.blacklist} 条 · 白名单 ${result.whitelist} 条`
+      + (result.reconciled ? ` · 已核实 ${result.reconciled} 条源地址解封` : '');
+  } finally {
+    syncingLists = false;
+    buttons.forEach(item => item.disabled = false);
+    button.textContent = '重置';
+  }
+}
+function deviceRowAction(row, type) {
+  const ip = (row.ip || row.network || '').replace(/\/32$/, '');
+  const local = row.origin === 'local';
+  const subnet = local && validDeviceNetwork(ip);
+  if (local) {
+    if (type !== 'whitelist' || !row.enabled || row.expires_at || (!validDeviceIp(ip) && !subnet)) {
+      return '<span title="停用、限时或非 IPv4 规则仅在平台管理">仅本地</span>';
+    }
+  } else if (!row.device_editable) {
+    return '<span title="仅支持手工添加且协议为 any 的规则">设备只读</span>';
+  }
+  const create = local && !subnet;
+  const hint = subnet ? '查看网段内的设备白名单，按单个 IP 管理' : create ? '将单个 IP 添加到防火墙' : '核对并管理该方向的设备条目';
+  return `<button class="secondary" title="${hint}" data-manage-device="${type}" data-device-ip="${esc(ip)}" data-direction="${row.direction==='dst'?'dst':'src'}" data-create="${create}">${create?'下发设备':'管理设备'}</button>`;
+}
 function blacklistOperation(row) {
-  if (row.origin === 'firewall') return '设备只读';
+  if (row.origin === 'firewall') return deviceRowAction(row, 'blacklist');
+  if (row.actual_state === 'unblocked' && row.desired_state === 'unblocked') {
+    return row.can_delete_local ? `<button class="danger" data-delete-black="${esc(row.id)}" data-history="1" data-address="${esc(row.ip)}">删除历史</button>` : '保留历史';
+  }
+  if (row.desired_state === 'pending_unblock') return row.actual_state === 'error' ? '请核对设备' : '—';
   if (row.can_delete_local) return `<button class="danger" data-delete-black="${esc(row.id)}" data-address="${esc(row.ip)}">删除本地</button>`;
   if (row.desired_state === 'blocked') return `<button class="danger" data-unblock="${esc(row.id)}">申请解封</button>`;
   return '待核对';
 }
-$('#clearExpiredBlack').addEventListener('click', async event => {
+const cleanupButtons = [$('#clearExpiredBlack'), $('#clearHistoryBlack')].filter(Boolean);
+async function cleanupBlacklist(event) {
   const button = event.currentTarget, feedback = $('#expiredFeedback');
   if (button.disabled || !requireToken()) return;
-  button.disabled = true;
-  const endpoint = '/api/v1/blacklist/expired/';
-  feedback.textContent = '正在核对过期记录…';
+  const history = button.id === 'clearHistoryBlack';
+  const endpoint = history ? '/api/v1/blacklist/history/' : '/api/v1/blacklist/expired/';
+  const label = history ? '已解封历史' : '过期记录';
+  cleanupButtons.forEach(item => item.disabled = true);
+  feedback.textContent = '正在核对' + label + '…';
   try {
     const preview = await api(endpoint + 'preview', {cache:'no-store'});
     if (!preview.count) {
-      feedback.textContent = '没有可清理的本地过期记录';
+      feedback.textContent = '没有可清理的本地' + label;
       return;
     }
-    if (!confirm(`确认删除全部 ${preview.count} 条已过期且未下发的本地黑名单，并撤销 ${preview.actions} 个关联待执行任务？包括其他分页和筛选外记录。不会解封或修改防火墙名单。`)) {
+    const question = history
+      ? `确认删除全部 ${preview.count} 条本地已解封历史？包括其他分页和筛选外记录。保留任务和审计日志，不修改防火墙名单。`
+      : `确认删除全部 ${preview.count} 条已过期且未下发的本地黑名单，并撤销 ${preview.actions} 个关联待执行任务？包括其他分页和筛选外记录。不会解封或修改防火墙名单。`;
+    if (!confirm(question)) {
       feedback.textContent = '已取消，名单未变更';
       return;
     }
     feedback.textContent = '正在清理…';
     const result = await api(endpoint+'cleanup', {method:'POST',body:JSON.stringify({snapshot:preview.snapshot})});
-    const message = `已删除 ${result.deleted} 条过期记录，撤销 ${result.cancelled_actions} 个待执行任务`;
+    const message = history ? `已删除 ${result.deleted} 条本地已解封历史` :
+      `已删除 ${result.deleted} 条过期记录，撤销 ${result.cancelled_actions} 个待执行任务`;
     feedback.textContent = message;
     show(message);
     listInfo('blacklist').page = 1;
@@ -215,37 +342,47 @@ $('#clearExpiredBlack').addEventListener('click', async event => {
   } catch (error) {
     feedback.textContent = error.message;
     show(error.message,true);
-  } finally { button.disabled = false; }
-});
+  } finally { cleanupButtons.forEach(item => item.disabled = false); }
+}
+cleanupButtons.forEach(button => button.addEventListener('click', cleanupBlacklist));
 async function loadBlacklist() {
   ensureListControls('blacklist','#blacklistRows',listFilters);
   const rows = await listApi('blacklist','/api/v1/blacklist');
+  if (!rows.length && listInfo('blacklist').page > 1) {
+    listInfo('blacklist').page = 1;
+    return loadBlacklist();
+  }
   $('#blacklistRows').innerHTML = rows.length ? rows.map(row => {
     const location = {INTERNAL:'内网 / 保留地址',UNKNOWN:'归属地未知'}[row.location] || row.location || '待查询';
-    const status = row.desired_state === 'pending_block' ? (row.dispatch_hint || '本地待下发') :
-      row.origin === 'firewall' ? '设备已记录' : row.actual_state;
-    return `<tr><td>${esc(row.ip)}</td><td>${esc(location)}</td><td>${row.direction==='dst'?'目的地址':'源地址'}</td>
+    const status = row.status_label || row.dispatch_hint || row.actual_state;
+    return `<tr><td>${esc(row.ip)}</td><td>${esc(location)}</td><td><span class="list-direction">${row.direction==='dst'?'目的地址':'源地址'}</span></td>
       <td>${esc(row.description||(row.origin==='firewall'?'--':row.category==='MANUAL'?'人工封禁':row.category||'--'))}</td><td>${badge(status)}</td>
       <td>${esc(row.age_time==='Permanent'?'永久':row.age_time?row.age_time+' 分钟':fmt(row.desired_expires_at))}</td><td>${fmt(row.inserted_at||row.first_seen_at)}</td>
       <td>${esc(row.hit_count||0)}</td><td>${row.origin==='firewall'?'防火墙同步':esc('本地 · '+row.source)}</td>
-      <td>${blacklistOperation(row)}</td></tr>`;
+      <td><div class="row-actions">${blacklistOperation(row)}</div></td></tr>`;
   }).join('') : empty(10);
 }
 async function loadWhitelist() {
   ensureListControls('whitelist','#whitelistRows',listFilters);
   const rows = await listApi('whitelist','/api/v1/whitelist');
+  if (!rows.length && listInfo('whitelist').page > 1) {
+    listInfo('whitelist').page = 1;
+    return loadWhitelist();
+  }
   $('#whitelistRows').innerHTML = rows.length ? rows.map(row => {
     const origin = {firewall:'防火墙同步','local+firewall':'本地 + 防火墙',local:'本地'}[row.origin] || '本地';
-    const action = row.origin === 'firewall' ? '设备只读' :
+    const device = deviceRowAction(row, 'whitelist');
+    const local = row.origin === 'firewall' ? '' :
       `<button class="danger" data-delete-white="${esc(row.id)}" data-address="${esc(row.network)}">删除本地</button>`;
-    return `<tr><td>${esc(row.network)}</td><td>${row.direction==='dst'?'目的地址':'源地址'}</td>
-      <td>${esc(row.description||row.reason||'--')}</td><td>${badge(row.enabled?'enabled':'disabled')}</td>
-      <td>${esc(row.age_time||fmt(row.expires_at))}</td><td>${fmt(row.created_at)}</td>
-      <td>${esc(row.hit_count||0)}</td><td>${esc(origin)}</td><td>${action}</td></tr>`;
+    return `<tr><td>${esc(row.network)}</td><td><span class="list-direction">${row.direction==='dst'?'目的地址':'源地址'}</span></td>
+      <td>${esc(row.description||row.reason||'--')}</td><td>${badge(row.status_label || (row.enabled?'已启用':'已停用'))}</td>
+      <td>${esc(row.age_time==='Permanent'?'永久':row.age_time?row.age_time+' 分钟':fmt(row.expires_at))}</td><td>${fmt(row.created_at)}</td>
+      <td>${esc(row.hit_count||0)}</td><td>${esc(origin)}</td><td><div class="row-actions">${device}${local}</div></td></tr>`;
   }).join('') : empty(9);
 }
 async function loadLists(){await Promise.all([loadBlacklist(),loadWhitelist(),loadFirewallSyncTarget().catch(()=>{})])}
 function actionOperation(action) {
+  if (action.release_obsolete) return '无需重试';
   if (action.action_type === 'VMWARE_RESTART') {
     if (action.asset_probe_status === 'online') return '<span class="badge ok">已在线</span>';
     if (action.asset_probe_status === 'offline') return '离线 · 请到 VMware 恢复核对';
@@ -296,23 +433,129 @@ async function loadOperations(){
  if(failed)throw failed.reason;
 }
 function requireToken(){if(state.token)return true;openAuth();return false}
-async function review(id,op){if(!requireToken())return;const prompts={claim:'请输入认领说明：',approve:'请输入批准及处置原因：',reject:'请输入拒绝原因：'};const reason=prompt(prompts[op]||'请输入研判原因：');if(!reason)return;await api(`/api/v1/reviews/${encodeURIComponent(id)}/${op}`,{method:'POST',body:JSON.stringify({reason})});show('研判结果已提交');loadReviews()}
+const reviewDialog=$('#reviewDialog'), reviewForm=$('#reviewForm');
+let currentReview=null;
+const reviewHints={
+  approve:'申请封禁来源 IP 10000 分钟。提交后可到黑白名单查看实际下发结果。',
+  reject:'仅关闭本次研判。后续事件仍按现有规则处理。',
+  ignore:'在所选时段内跳过同一来源 IP、数据源及类型的重复研判，仍记录事件并执行自动封禁剧本。',
+  watch:'同类事件再次达到人工研判条件时，若命中次数达到设定值或等级高于首次关联事件，将以“观察升级”重新进入待处理队列。自动封禁剧本照常运行。',
+  whitelist:'仅限操作员。将这个来源 IP 加入本地永久白名单，适用于所有数据源和类型，后续匹配事件跳过自动封禁。不会修改防火墙名单。'
+};
+function updateReviewOptions(){
+  const mode=reviewForm.elements.choice.value;
+  $('#reviewHint').textContent=reviewHints[mode]||'请选择本次处置方式。';
+  $('#ignoreOptions').hidden=mode!=='ignore';
+  $('#watchOptions').hidden=mode!=='watch';
+  reviewForm.elements.watchCount.disabled=mode!=='watch';
+  $('#reviewSubmit').disabled=!mode;
+  $('#reviewSubmit').textContent=mode?'确认'+reviewForm.querySelector('input[name="choice"]:checked').parentElement.textContent:'确认处理';
+  $('#reviewError').textContent='';
+}
+reviewForm.addEventListener('change',e=>{if(e.target.name==='choice')updateReviewOptions()});
+reviewForm.querySelectorAll('[data-dismiss-review]').forEach(b=>b.addEventListener('click',()=>reviewDialog.close()));
+reviewDialog.addEventListener('cancel',e=>{if(reviewForm.getAttribute('aria-busy')==='true')e.preventDefault()});
+async function submitReview(id,op,body){
+  return api(`/api/v1/reviews/${encodeURIComponent(id)}/${op}`,{method:'POST',body:JSON.stringify(body)});
+}
+async function review(id,op){
+  if(!requireToken())return;
+  const row=reviewRowsById.get(id);
+  if(!row)throw new Error('列表已更新，请重新选择');
+  if(op==='claim'||op==='resume'){
+    const reason=prompt((op==='claim'?'认领 '+row.ip:'恢复 '+row.ip+' 后续同类事件的正常研判')+'，请输入原因')?.trim();
+    if(!reason)return;
+    await submitReview(id,op,{reason});
+    show(op==='claim'?'研判单已认领':'后续同类事件已恢复正常研判');
+    await loadReviews();
+    return;
+  }
+  currentReview=row;
+  reviewForm.reset();
+  $('#reviewContext').textContent=`来源 ${row.ip}  →  目标 ${row.target_ip||'未知'}\n${row.source} · ${row.category} · 首次等级 ${row.severity||'未知'} · 命中 ${row.count} 次`;
+  reviewForm.elements.watchCount.min=Number(row.count)+1;
+  reviewForm.elements.watchCount.value=Math.max(1,Number(row.count)*2);
+  updateReviewOptions();
+  reviewDialog.showModal();
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('[data-resume-review]');
+  if(b)review(b.dataset.resumeReview,'resume').catch(error=>show(error.message,true));
+});
+reviewForm.addEventListener('submit',async e=>{
+  e.preventDefault();
+  if(reviewForm.getAttribute('aria-busy')==='true')return;
+  const row=currentReview, op=reviewForm.elements.choice.value, body={reason:reviewForm.elements.reason.value.trim()};
+  if(!op||!body.reason){$('#reviewError').textContent='请选择处置方式并填写研判原因';return}
+  if(op==='ignore')body.hours=Number(reviewForm.elements.hours.value);
+  if(op==='watch')body.watch_count=Number(reviewForm.elements.watchCount.value);
+  if(op==='whitelist'){
+    if(!confirm(`确认将 ${row.ip} 加入本地永久白名单？所有数据源的后续匹配事件都将跳过自动封禁。`))return;
+    body.confirm_ip=row.ip;
+  }
+  const controls=[...reviewForm.querySelectorAll('button,input,select')].filter(x=>!x.disabled);
+  reviewForm.setAttribute('aria-busy','true');
+  controls.forEach(x=>x.disabled=true);
+  try{
+    const result=await submitReview(row.id,op,body);
+    reviewDialog.close();
+    const message={approve:'封禁任务已提交',reject:'已拒绝本次封禁',watch:'已加入持续观察',whitelist:'已加入本地白名单'};
+    show(op==='ignore'?'已忽略至 '+fmt(result.control.until):message[op]);
+    await loadReviews().catch(()=>show('研判已提交，请刷新列表查看结果',true));
+  }catch(error){$('#reviewError').textContent=error.message}
+  finally{controls.forEach(x=>x.disabled=false);reviewForm.removeAttribute('aria-busy')}
+});
 async function unblock(id){if(!requireToken())return;const reason=prompt('请输入解除封禁原因：');if(!reason)return;await api(`/api/v1/blacklist/${encodeURIComponent(id)}`,{method:'DELETE',body:JSON.stringify({reason})});show('解封任务已进入队列');loadBlacklist()}
-async function deleteLocalListEntry(list, id, address) {
+async function deleteLocalListEntry(list, id, address, history=false) {
   if (!requireToken()) return;
   const label = list === 'blacklist' ? '黑名单' : '白名单';
-  const reason = prompt(`删除 云枢安全运营平台 本地${label} ${address}。请输入删除原因。`)?.trim();
+  const reason = prompt(history ? `仅删除 ${address} 的本地已解封历史，不修改防火墙。请输入删除原因。` :
+    `仅删除本地${label} ${address}，防火墙上的规则仍会保留。请输入删除原因。`)?.trim();
   if (!reason) return;
   const result = await api(`/api/v1/${list}/${encodeURIComponent(id)}/local`, {
-    method:'DELETE', body:JSON.stringify({reason}),
+    method:'DELETE', body:JSON.stringify({reason,history}),
   });
   show(`本地${label}已删除${result.cancelled_actions ? `，已撤销 ${result.cancelled_actions} 个待下发任务` : ''}`);
   await (list === 'blacklist' ? loadBlacklist() : loadWhitelist());
 }
 async function retry(id){if(!requireToken())return;const reason=prompt('确认外部依赖已恢复，并填写重试原因：');if(!reason)return;await api(`/api/v1/actions/${encodeURIComponent(id)}/retry`,{method:'POST',body:JSON.stringify({reason})});show('任务已重新入队');loadOperations()}
 const loaders={overview:loadOverview,events:loadEvents,reviews:loadReviews,lists:loadLists,operations:loadOperations};
-async function updateHealth(){try{const ready=await api('/health/ready');$('#health').textContent=ready.status==='ready'?'系统就绪':'服务观察中';$('#health').className='health ok'}catch(e){$('#health').textContent='部分服务延迟';$('#health').className='health warn'}}
-async function refresh(){const view=state.view,id=++state.refreshId,target=document.getElementById(view);target.classList.add('is-loading');$('#refreshButton').disabled=true;updateHealth();try{await loaders[view]();if(id===state.refreshId&&state.token)sessionStorage.setItem('monitor3_last_view',view)}catch(e){if(e.name==='AbortError')return;if(id===state.refreshId){$('#health').textContent=e.status===401?'等待认证':'数据加载失败';if(e.status===401&&!$('#authDialog').open)openAuth();else show(e.message,true)}}finally{if(id===state.refreshId){target.classList.remove('is-loading');$('#refreshButton').disabled=false}}}
+async function updateHealth(id){
+  let ready = false;
+  try { ready = (await api('/health/ready')).status === 'ready'; } catch {}
+  if (id !== state.refreshId || state.loadFailure) return;
+  $('#health').textContent = ready ? '系统就绪' : '部分服务延迟';
+  $('#health').className = ready ? 'health ok' : 'health warn';
+}
+function warnRefresh(message){
+  state.loadFailure = true;
+  $('#health').textContent = message;
+  $('#health').className = 'health warn';
+}
+async function refresh(){
+  const view = state.view, id = ++state.refreshId, target = document.getElementById(view);
+  if (view !== 'overview') state.overviewController?.abort();
+  target.classList.add('is-loading');
+  $('#refreshButton').disabled = true;
+  state.loadFailure = false;
+  updateHealth(id);
+  try {
+    const message = await loaders[view]();
+    if (id !== state.refreshId) return;
+    if (view === 'overview' && message) warnRefresh(message);
+    if (state.token) sessionStorage.setItem('monitor3_last_view',view);
+  } catch(e) {
+    if (e.name === 'AbortError' || id !== state.refreshId) return;
+    warnRefresh(e.status === 401 ? '等待认证' : '数据加载失败');
+    if (e.status === 401 && !$('#authDialog').open) openAuth();
+    else show(e.message,true);
+  } finally {
+    if (id === state.refreshId) {
+      target.classList.remove('is-loading');
+      $('#refreshButton').disabled = false;
+    }
+  }
+}
 function switchView(view) {
   const changed = state.view !== view;
   if (changed) document.getElementById(state.view).classList.remove('is-loading');
@@ -328,8 +571,8 @@ function switchView(view) {
   return refresh();
 }
 function openAuth(){$('#tokenInput').value=state.token;$('#authDialog').showModal();$('#tokenInput').focus()}
-document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.view)switchView(b.dataset.view);if(b.dataset.review)review(b.dataset.review,b.dataset.op).catch(x=>show(x.message,true));if(b.dataset.unblock)unblock(b.dataset.unblock).catch(x=>show(x.message,true));if(b.dataset.deleteBlack)deleteLocalListEntry('blacklist',b.dataset.deleteBlack,b.dataset.address).catch(x=>show(x.message,true));if(b.dataset.deleteWhite)deleteLocalListEntry('whitelist',b.dataset.deleteWhite,b.dataset.address).catch(x=>show(x.message,true));if(b.dataset.retry)retry(b.dataset.retry).catch(x=>show(x.message,true));if(b.dataset.closeDialog)document.getElementById(b.dataset.closeDialog).close();if(b.dataset.listTab)setListTab(b.dataset.listTab)});
-$('#refreshButton').addEventListener('click',refresh);$('#authButton').addEventListener('click',openAuth);$('#saveToken').addEventListener('click',()=>{state.token=$('#tokenInput').value.trim();if(state.token)sessionStorage.setItem('monitor3_token',state.token);else sessionStorage.removeItem('monitor3_token');refresh()});
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.view)switchView(b.dataset.view);if(b.dataset.review)review(b.dataset.review,b.dataset.op).catch(x=>show(x.message,true));if(b.dataset.unblock)unblock(b.dataset.unblock).catch(x=>show(x.message,true));if(b.dataset.deleteBlack)deleteLocalListEntry('blacklist',b.dataset.deleteBlack,b.dataset.address,b.dataset.history==='1').catch(x=>show(x.message,true));if(b.dataset.deleteWhite)deleteLocalListEntry('whitelist',b.dataset.deleteWhite,b.dataset.address).catch(x=>show(x.message,true));if(b.dataset.retry)retry(b.dataset.retry).catch(x=>show(x.message,true));if(b.dataset.closeDialog)document.getElementById(b.dataset.closeDialog).close();if(b.dataset.listTab)setListTab(b.dataset.listTab)});
+$('#refreshButton').addEventListener('click',refresh);$('#authButton').addEventListener('click',openAuth);$('#saveToken').addEventListener('click',()=>{clearOverview();state.token=$('#tokenInput').value.trim();if(state.token)sessionStorage.setItem('monitor3_token',state.token);else sessionStorage.removeItem('monitor3_token');refresh()});
 $('#navToggle').addEventListener('click',()=>{const collapsed=!document.body.classList.contains('nav-collapsed');document.body.classList.toggle('nav-collapsed',collapsed);localStorage.setItem('monitor3_nav_collapsed',collapsed?'1':'0');$('#navToggle').textContent=collapsed?'›':'‹';$('#navToggle').title=collapsed?'展开侧栏':'收缩侧栏'});
 if(localStorage.getItem('monitor3_nav_collapsed')==='1'){document.body.classList.add('nav-collapsed');$('#navToggle').textContent='›'}
 $('#addBlacklist').addEventListener('click',()=>{if(requireToken()){$('#blackError').textContent='';$('#blackDialog').showModal()}});$('#addWhitelist').addEventListener('click',()=>{if(requireToken())$('#whiteDialog').showModal()});

@@ -315,7 +315,21 @@ dialog .dialog-head > button { flex-shrink: 0; }
   #assets .responsive-table th[data-column="操作"] { width: 24%; }
   #reviews .responsive-table th[data-column="事件时间"] { width: 12em; }
   #reviews .responsive-table th[data-column="原因"] { width: 23%; }
-  #reviews .responsive-table th[data-column="操作"] { width: 17%; }
+  #reviews .responsive-table th[data-column="操作"] { width: max(9em, 11%); }
+  #whitePanel .responsive-table th[data-column="操作"] { width: 14em; }
+  #whitePanel .responsive-table th[data-column="加入时间"] { width: 16%; }
+  :is(#reviews, #whitePanel, #blackPanel) .responsive-table :is(th, td)[data-column="命中"] {
+    width: 7.5em;
+    white-space: nowrap;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    padding-inline-end: 1em;
+  }
+  :is(#reviews, #whitePanel, #blackPanel) .responsive-table .row-actions button {
+    white-space: nowrap;
+    flex: none;
+  }
+  #whitePanel .responsive-table td[data-column="方向"] { white-space: nowrap; }
   #playbooks .playbook-list .responsive-table th[data-column="操作"] { width: 16%; }
   .table-wrap > .responsive-table td[data-column="原因"] { white-space: pre-wrap; }
 }
@@ -424,7 +438,6 @@ dialog input:not([type="checkbox"]), dialog :is(select, textarea) { min-width: 0
 
 @container table-panel (min-width:861px) {
   #blackPanel .responsive-table th[data-column="加入时间"] { width:13.5%; }
-  #blackPanel .responsive-table th[data-column="命中"] { width:5%; }
   #blackPanel .responsive-table :is(th,td)[data-column="命中"] { padding-inline-start:4px; white-space:nowrap; }
   #blackPanel .responsive-table :is(th,td)[data-column="加入时间"] { white-space:nowrap; }
 }

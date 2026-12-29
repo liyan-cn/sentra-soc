@@ -47,3 +47,27 @@ def test_sync_once_mirrors_and_removes_stale_firewall_rows(tmp_path):
     sync_once(db, firewall)
     with db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM firewall_list_entries").fetchone()[0] == 1
+
+
+def test_older_refresh_cannot_restore_rows_after_newer_empty_snapshot(tmp_path, monkeypatch):
+    from monitor.workers import firewall_sync_worker
+
+    frozen = firewall_sync_worker.utc_now()
+    monkeypatch.setattr(firewall_sync_worker, "utc_now", lambda: frozen)
+    db = Database(tmp_path / "overlap.db")
+    db.initialize()
+
+    class Empty:
+        def list_items(self, kind):
+            return []
+
+    class Slow:
+        def list_items(self, kind):
+            if kind == "blacklist":
+                return HuaweiFirewallClient.parse_list_output(SAMPLE, kind)
+            assert sync_once(db, Empty()) == {"blacklist": 0, "whitelist": 0}
+            return []
+
+    assert sync_once(db, Slow()) is None
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM firewall_list_entries").fetchone()[0] == 0

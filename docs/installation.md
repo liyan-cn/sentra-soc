@@ -135,6 +135,21 @@ monitor3 backup rehearse --input /absolute/path/to/backup.db
 `monitor3 backup restore --input /absolute/path/to/backup.db --confirm`。
 不可只拷贝正在写入的 SQLite 主文件而忽略 WAL。
 
+## 独立 HTTPS 入口的发布检查
+
+若服务器同时运行 `monitor3-api.service` 和 `monitor3-https.service`，两者各自加载后台接口。
+网页脚本可直接从磁盘更新，旧进程却可能继续使用旧路由。更新或回滚接口后，同时重启两个服务，
+用安装该版本的虚拟环境运行以下只读检查。仅运行单个服务时，可将服务名单独作为参数传入检查脚本。
+
+```sh
+sudo systemctl restart monitor3-api.service monitor3-https.service
+.venv/bin/python deploy/check_web_release.py
+```
+
+检查脚本比较接口文件变更时间与主进程启动时间。验收时还要通过用户实际访问的 HTTPS 地址
+验证登录后的黑名单历史预览、研判筛选和名单重置。单独检查首页、静态脚本和健康接口无法证明新路由已加载。
+若重置提示“设备名单类型不存在”，先核实 HTTPS 服务是否仍将 `refresh` 识别为名单类型。
+
 ## 常见问题
 
 - 401：令牌未设置、失效或浏览器使用了旧令牌；不要把令牌写进 URL。

@@ -45,9 +45,10 @@ async function batchReview(operation) {
     show('请先选择需要处理的研判事件', true);
     return;
   }
-  const labels = {claim: '认领', approve: '批准及处置', reject: '拒绝'};
+  const labels = {claim: '认领', approve: '批准封禁', reject: '本次拒绝'};
   const reason = prompt(`请输入批量${labels[operation]}原因（共 ${ids.length} 项）：`);
-  if (!reason) return;
+  if (!reason?.trim()) return;
+  if (operation === 'approve' && !confirm(`将为选中的 ${ids.length} 张研判单申请封禁来源 IP，时长 10000 分钟。确认提交？`)) return;
   let succeeded = 0;
   const failures = [];
   for (const id of ids) {
